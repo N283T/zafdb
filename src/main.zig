@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (rest.len != 2) return usageError(stderr, "dump takes DIR and NAME");
         var out_buf: [1 << 20]u8 = undefined;
         var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
-        _ = try dump.dump(gpa, io, rest[0], rest[1], null, &out_writer.interface);
+        _ = try dump.dump(io, rest[0], rest[1], &out_writer.interface);
         try out_writer.interface.flush();
         return 0;
     }
@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer set.deinit(gpa);
         var out_buf: [1 << 20]u8 = undefined;
         var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
-        const written = try dump.dump(gpa, io, rest[0], rest[1], &set, &out_writer.interface);
+        const written = try dump.extract(gpa, io, rest[0], rest[1], &set, try std.Thread.getCpuCount(), &out_writer.interface);
         try out_writer.interface.flush();
         try stderr.print("extract: {d} records\n", .{written});
         try stderr.flush();

@@ -38,7 +38,9 @@ def main():
         for expected in records(src):
             got = next(dumped, None)
             if got != expected:
-                sys.exit(f"mismatch at record {n}: expected {expected[0][:60]!r}, got {got and got[0][:60]!r}")
+                sys.exit(
+                    f"mismatch at record {n}: expected {expected[0][:60]!r}, got {got and got[0][:60]!r}"
+                )
             if count_unique:
                 seen.add(hashlib.blake2b(expected[1].encode(), digest_size=16).digest())
             n += 1
