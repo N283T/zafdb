@@ -150,6 +150,7 @@ pub const Arg = union(enum) {
 };
 
 pub const Dispatch = struct {
+    pipeline: *const Pipeline,
     args: []const Arg,
     groups: usize,
     threads_per_group: usize,
@@ -159,7 +160,7 @@ pub const Dispatch = struct {
 /// wait for the last (the queue runs them in order). Keeping each command
 /// buffer short avoids the window server's watchdog, which aborts long GPU
 /// work on the display GPU ("Impacting Interactivity").
-pub fn runAll(dev: *const Device, p: *const Pipeline, dispatches: []const Dispatch, log: *std.Io.Writer) !void {
+pub fn runAll(dev: *const Device, dispatches: []const Dispatch, log: *std.Io.Writer) !void {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     var cbs: [4096]Id = undefined;
@@ -167,7 +168,7 @@ pub fn runAll(dev: *const Device, p: *const Pipeline, dispatches: []const Dispat
     for (dispatches, 0..) |d, k| {
         const cb = send(FnId)(dev.queue, sel("commandBuffer"));
         const enc = send(FnId)(cb, sel("computeCommandEncoder"));
-        send(FnSetPipeline)(enc, sel("setComputePipelineState:"), p.pso);
+        send(FnSetPipeline)(enc, sel("setComputePipelineState:"), d.pipeline.pso);
         for (d.args, 0..) |a, i| switch (a) {
             .buffer => |b| send(FnSetBuffer)(enc, sel("setBuffer:offset:atIndex:"), b.buf, 0, i),
             .buffer_at => |b| send(FnSetBuffer)(enc, sel("setBuffer:offset:atIndex:"), b.buf.buf, b.offset, i),

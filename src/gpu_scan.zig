@@ -45,16 +45,56 @@ const kernel_grouped = @embedFile("msv_grouped.metal");
 
 const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
 
-/// A query compiled for the GPU.
-const GpuQuery = struct {
-    profile: *const msv.Profile,
+/// Targets longer than this go to the whole-SIMD-group kernel, whose rows
+/// are shortest: a dispatch lasts as long as its longest target, and with
+/// the grouped kernel a few long targets held up whole dispatches. Full
+/// store, M=337: 372 s grouped only, 191 s whole-SIMD-group only; with this
+/// split 177 s at 1024, 158 s at 512, 160 s at 256.
+const long_target = 512;
+
+/// One compiled kernel variant for a query.
+const Kernel = struct {
+    pipeline: metal.Pipeline,
+    costs: metal.Buffer,
     cells: usize,
     /// Lanes per target (a power of two dividing 32).
     width: usize,
-    pipeline: metal.Pipeline,
-    costs: metal.Buffer,
+
+    fn init(gpa: std.mem.Allocator, dev: *const metal.Device, p: *const msv.Profile, w: usize, log: *Io.Writer) !Kernel {
+        const cells = (p.m + w - 1) / w;
+        // Measured on small BFD: threadgroup costs and 16-bit DP values were
+        // each about 8% faster than device costs and 32-bit values.
+        const tg_costs: u8 = if (n_codes * cells * w <= 28 * 1024) 1 else 0;
+        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, if (w == simd_width) kernel_full else kernel_grouped }, 0);
+        defer gpa.free(src);
+        var pipeline = try dev.pipeline(src, "msv", log);
+        errdefer pipeline.deinit();
+        const stride = cells * w;
+        var costs = try dev.buffer(n_codes * stride);
+        const c = costs.contents()[0 .. n_codes * stride];
+        @memset(c, 255);
+        for (0..n_codes) |x| @memcpy(c[x * stride ..][0..p.m], p.costs[x * p.mp ..][0..p.m]);
+        return .{ .pipeline = pipeline, .costs = costs, .cells = cells, .width = w };
+    }
+
+    fn deinit(self: *Kernel) void {
+        self.pipeline.deinit();
+        self.costs.deinit();
+    }
+};
+
+/// A query compiled for the GPU.
+const GpuQuery = struct {
+    profile: *const msv.Profile,
+    short: Kernel,
+    /// Whole-SIMD-group kernel for long targets; null when `short` is one.
+    long: ?Kernel,
     /// Minimum passing byte J score per target length.
     min_xj: std.ArrayList(u16) = .empty,
+
+    fn forLong(self: *const GpuQuery) *const Kernel {
+        return if (self.long) |*k| k else &self.short;
+    }
 };
 
 pub const Result = struct {
@@ -91,26 +131,16 @@ pub fn scan(
     defer gpa.free(queries);
     var built: usize = 0;
     defer for (queries[0..built]) |*q| {
-        q.pipeline.deinit();
-        q.costs.deinit();
+        q.short.deinit();
+        if (q.long) |*k| k.deinit();
         q.min_xj.deinit(gpa);
     };
     for (profiles, queries) |*p, *q| {
         const w = groupWidth(p.m);
-        const cells = (p.m + w - 1) / w;
-        // Measured on small BFD: threadgroup costs and 16-bit DP values were
-        // each about 8% faster than device costs and 32-bit values.
-        const tg_costs: u8 = if (n_codes * cells * w <= 28 * 1024) 1 else 0;
-        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, if (w == simd_width) kernel_full else kernel_grouped }, 0);
-        defer gpa.free(src);
-        var pipeline = try dev.pipeline(src, "msv", log);
-        errdefer pipeline.deinit();
-        const stride = cells * w;
-        var costs = try dev.buffer(n_codes * stride);
-        const c = costs.contents()[0 .. n_codes * stride];
-        @memset(c, 255);
-        for (0..n_codes) |x| @memcpy(c[x * stride ..][0..p.m], p.costs[x * p.mp ..][0..p.m]);
-        q.* = .{ .profile = p, .cells = cells, .width = w, .pipeline = pipeline, .costs = costs };
+        var short = try Kernel.init(gpa, &dev, p, w, log);
+        errdefer short.deinit();
+        const long: ?Kernel = if (w == simd_width) null else try Kernel.init(gpa, &dev, p, simd_width, log);
+        q.* = .{ .profile = p, .short = short, .long = long };
         built += 1;
     }
 
@@ -128,6 +158,8 @@ pub fn scan(
         .starts = try dev.buffer((chunk_ids + 1) * 4),
         .out = try dev.buffer(chunk_ids * 2),
         .counter = try dev.buffer(max_dispatches * 4),
+        .out_long = try dev.buffer(chunk_ids * 2),
+        .counter_long = try dev.buffer(max_dispatches * 4),
         .sel = try dev.buffer(chunk_ids * 4),
     };
     defer st.deinit();
@@ -233,6 +265,11 @@ const State = struct {
     starts: metal.Buffer,
     out: metal.Buffer,
     counter: metal.Buffer,
+    /// Long-target dispatches write here, so that Metal's hazard tracking
+    /// does not order them after the short-target dispatches and the two
+    /// kinds can run side by side.
+    out_long: metal.Buffer,
+    counter_long: metal.Buffer,
     /// Chunk-local indices of the targets to score.
     sel: metal.Buffer,
     tjb_buf: ?metal.Buffer = null,
@@ -243,6 +280,8 @@ const State = struct {
         self.starts.deinit();
         self.out.deinit();
         self.counter.deinit();
+        self.out_long.deinit();
+        self.counter_long.deinit();
         self.sel.deinit();
         if (self.tjb_buf) |*t| t.deinit();
     }
@@ -261,12 +300,21 @@ const State = struct {
         // were not read.
         const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
         const sel: [*]u32 = @ptrCast(@alignCast(self.sel.contents()));
+        // Long targets first (see `long_target`), then the rest.
         var n_sel: usize = 0;
         var max_len: usize = 0;
         for (start..end + 1) |id| st[id - start] = @intCast(self.off.u64At(id) - lo);
         for (0..count) |i| {
             const len = st[i + 1] - st[i];
-            if (len == 0 or self.mask[start + i] & self.db_mask == 0) continue;
+            if (len <= long_target or self.mask[start + i] & self.db_mask == 0) continue;
+            sel[n_sel] = @intCast(i);
+            n_sel += 1;
+            max_len = @max(max_len, len);
+        }
+        const n_long = n_sel;
+        for (0..count) |i| {
+            const len = st[i + 1] - st[i];
+            if (len == 0 or len > long_target or self.mask[start + i] & self.db_mask == 0) continue;
             sel[n_sel] = @intCast(i);
             n_sel += 1;
             max_len = @max(max_len, len);
@@ -292,14 +340,17 @@ const State = struct {
             var nd: usize = 0;
             var first: usize = 0;
             while (first < n_sel) {
+                // Dispatches never mix long and short targets.
+                const stop = if (first < n_long) n_long else n_sel;
+                const k = if (first < n_long) q.forLong() else &q.short;
                 var last = first;
                 var acc: u64 = 0;
-                while (last < n_sel and (acc < budget or last == first)) : (last += 1) acc += st[sel[last] + 1] - st[sel[last]];
+                while (last < stop and (acc < budget or last == first)) : (last += 1) acc += st[sel[last] + 1] - st[sel[last]];
                 if (nd == max_dispatches) return error.ChunkTooLarge;
                 params_list[nd] = .{
                     .first = @intCast(first),
                     .n = @intCast(last),
-                    .stride = @intCast(q.cells * q.width),
+                    .stride = @intCast(k.cells * k.width),
                     .bias = p.bias,
                     .tbm = p.tbm,
                     .tec = p.tec,
@@ -309,24 +360,26 @@ const State = struct {
                 args_list[nd] = .{
                     .{ .buffer = &res },
                     .{ .buffer = &self.starts },
-                    .{ .buffer = &q.costs },
+                    .{ .buffer = &k.costs },
                     .{ .buffer = &self.tjb_buf.? },
-                    .{ .buffer = &self.out },
-                    .{ .buffer_at = .{ .buf = &self.counter, .offset = nd * 4 } },
+                    .{ .buffer = if (first < n_long) &self.out_long else &self.out },
+                    .{ .buffer_at = .{ .buf = if (first < n_long) &self.counter_long else &self.counter, .offset = nd * 4 } },
                     .{ .bytes = std.mem.asBytes(&params_list[nd]) },
                     .{ .buffer = &self.sel },
                 };
-                dispatches[nd] = .{ .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
+                dispatches[nd] = .{ .pipeline = &k.pipeline, .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
                 nd += 1;
                 first = last;
             }
             @memset(self.counter.contents()[0 .. nd * 4], 0);
+            @memset(self.counter_long.contents()[0 .. nd * 4], 0);
             const g0 = Io.Clock.awake.now(io);
-            try metal.runAll(self.dev, &q.pipeline, dispatches[0..nd], self.log);
+            try metal.runAll(self.dev, dispatches[0..nd], self.log);
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
             const xs: [*]const u16 = @ptrCast(@alignCast(self.out.contents()));
-            for (sel[0..n_sel]) |i| {
-                const xj = xs[i];
+            const xs_long: [*]const u16 = @ptrCast(@alignCast(self.out_long.contents()));
+            for (sel[0..n_sel], 0..) |i, si| {
+                const xj = if (si < n_long) xs_long[i] else xs[i];
                 if (xj == 0xFFFF or xj >= q.min_xj.items[st[i + 1] - st[i]]) try list.append(self.gpa, @intCast(start + i));
             }
         }
