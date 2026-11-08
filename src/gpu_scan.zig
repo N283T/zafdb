@@ -75,7 +75,9 @@ pub fn scan(
     };
     for (profiles, queries) |*p, *q| {
         const cells = (p.m + simd_width - 1) / simd_width;
-        const tg_costs: u8 = if (1 == 1 and n_codes * cells * simd_width <= 28 * 1024) 1 else 0;
+        // Measured on small BFD: threadgroup costs and 16-bit DP values were
+        // each about 8% faster than device costs and 32-bit values.
+        const tg_costs: u8 = if (n_codes * cells * simd_width <= 28 * 1024) 1 else 0;
         const src = try std.fmt.allocPrintSentinel(gpa, "#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ cells, tg_costs, kernel_source }, 0);
         defer gpa.free(src);
         var pipeline = try dev.pipeline(src, "msv", log);
@@ -103,6 +105,7 @@ pub fn scan(
         .starts = try dev.buffer((chunk_ids + 1) * 4),
         .out = try dev.buffer(chunk_ids * 2),
         .counter = try dev.buffer(max_dispatches * 4),
+        .sel = try dev.buffer(chunk_ids * 4),
     };
     defer st.deinit();
 
@@ -207,6 +210,8 @@ const State = struct {
     starts: metal.Buffer,
     out: metal.Buffer,
     counter: metal.Buffer,
+    /// Chunk-local indices of the targets to score.
+    sel: metal.Buffer,
     tjb_buf: ?metal.Buffer = null,
     tjb_len: usize = 0,
     result: Result = .{},
@@ -215,6 +220,7 @@ const State = struct {
         self.starts.deinit();
         self.out.deinit();
         self.counter.deinit();
+        self.sel.deinit();
         if (self.tjb_buf) |*t| t.deinit();
     }
 
@@ -228,13 +234,20 @@ const State = struct {
         var res = try self.dev.wrap(buf);
         defer res.deinit();
 
-        // Unselected targets were not read and score garbage (the kernel
-        // clamps residue codes, so this stays in bounds); their results are
-        // ignored below.
+        // Only selected, non-empty targets are scored; unselected residues
+        // were not read.
         const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
+        const sel: [*]u32 = @ptrCast(@alignCast(self.sel.contents()));
+        var n_sel: usize = 0;
         var max_len: usize = 0;
         for (start..end + 1) |id| st[id - start] = @intCast(self.off.u64At(id) - lo);
-        for (0..count) |i| max_len = @max(max_len, st[i + 1] - st[i]);
+        for (0..count) |i| {
+            const len = st[i + 1] - st[i];
+            if (len == 0 or self.mask[start + i] & self.db_mask == 0) continue;
+            sel[n_sel] = @intCast(i);
+            n_sel += 1;
+            max_len = @max(max_len, len);
+        }
         if (max_len + 1 > self.tjb_len) {
             if (self.tjb_buf) |*t| t.deinit();
             self.tjb_buf = null;
@@ -252,13 +265,13 @@ const State = struct {
             const budget = @max(1, cells_per_dispatch / p.m);
             var params_list: [max_dispatches]Params = undefined;
             var dispatches: [max_dispatches]metal.Dispatch = undefined;
-            var args_list: [max_dispatches][7]metal.Arg = undefined;
+            var args_list: [max_dispatches][8]metal.Arg = undefined;
             var nd: usize = 0;
             var first: usize = 0;
-            while (first < count) {
+            while (first < n_sel) {
                 var last = first;
                 var acc: u64 = 0;
-                while (last < count and (acc < budget or last == first)) : (last += 1) acc += st[last + 1] - st[last];
+                while (last < n_sel and (acc < budget or last == first)) : (last += 1) acc += st[sel[last] + 1] - st[sel[last]];
                 if (nd == max_dispatches) return error.ChunkTooLarge;
                 params_list[nd] = .{
                     .first = @intCast(first),
@@ -278,6 +291,7 @@ const State = struct {
                     .{ .buffer = &self.out },
                     .{ .buffer_at = .{ .buf = &self.counter, .offset = nd * 4 } },
                     .{ .bytes = std.mem.asBytes(&params_list[nd]) },
+                    .{ .buffer = &self.sel },
                 };
                 dispatches[nd] = .{ .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
                 nd += 1;
@@ -288,22 +302,13 @@ const State = struct {
             try metal.runAll(self.dev, &q.pipeline, dispatches[0..nd], self.log);
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
             const xs: [*]const u16 = @ptrCast(@alignCast(self.out.contents()));
-            for (0..count) |i| {
-                const id = start + i;
-                if (self.mask[id] & self.db_mask == 0) continue;
-                const len = st[i + 1] - st[i];
-                if (len == 0) continue;
+            for (sel[0..n_sel]) |i| {
                 const xj = xs[i];
-                if (xj == 0xFFFF or xj >= q.min_xj.items[len]) try list.append(self.gpa, @intCast(id));
+                if (xj == 0xFFFF or xj >= q.min_xj.items[st[i + 1] - st[i]]) try list.append(self.gpa, @intCast(start + i));
             }
         }
-        for (0..count) |i| {
-            if (self.mask[start + i] & self.db_mask == 0) continue;
-            const len = st[i + 1] - st[i];
-            if (len == 0) continue;
-            self.result.residues += len;
-            self.result.scored += 1;
-        }
+        for (sel[0..n_sel]) |i| self.result.residues += st[i + 1] - st[i];
+        self.result.scored += n_sel;
         self.result.chunks += 1;
     }
 };

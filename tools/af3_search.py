@@ -161,6 +161,11 @@ def main():
         "--compare", type=Path, help="reference root with <label>/<db>/hits.{sto,tbl}"
     )
     ap.add_argument("--keep-candidates", action="store_true")
+    ap.add_argument(
+        "--gpu",
+        action="store_true",
+        help="run the MSV scan on the GPU, one pass per query, overlapping jackhmmer",
+    )
     args = ap.parse_args()
     args.out = args.out.resolve()
     if args.cpu == 0:
@@ -200,37 +205,50 @@ def main():
         labels.append(label)
 
     mask = sum(meta[db]["bit"] for db in dbs)
-    log(f"msv: {len(labels)} queries over {', '.join(dbs)}")
-    t0 = time.time()
-    with (args.out / "msv.log").open("w") as f:
-        subprocess.run(
-            [
-                str(ZAFDB),
-                "--passive-io",
-                "msv",
-                "--db",
-                str(args.zafdb),
-                "--out",
-                str(args.out / "msv"),
-                "--max-p",
-                args.max_p,
-                "--dbs",
-                str(mask),
-            ]
-            + [str(args.out / label / "query.hmm") for label in labels],
-            stderr=f,
-            check=True,
+    ex = ThreadPoolExecutor(args.jobs)
+    futures = []
+    msv_seconds = 0.0
+    # CPU mode scores all queries in one pass. GPU mode runs one pass per
+    # query so that each query's jackhmmer runs (on the CPU) overlap the
+    # next query's GPU scan.
+    passes = [[label] for label in labels] if args.gpu else [labels]
+    for group in passes:
+        log(
+            f"msv: {', '.join(group)} over {', '.join(dbs)}{' (GPU)' if args.gpu else ''}"
         )
-    msv_seconds = time.time() - t0
-    log(f"msv: {msv_seconds:.0f} s")
-
-    jobs = [(label, db) for label in labels for db in dbs]
-    with ThreadPoolExecutor(args.jobs) as ex:
-        results = list(ex.map(lambda j: search(args, meta, *j), jobs))
+        t0 = time.time()
+        with (args.out / "msv.log").open("a") as f:
+            subprocess.run(
+                [
+                    str(ZAFDB),
+                    "--passive-io",
+                    "msv",
+                    "--db",
+                    str(args.zafdb),
+                    "--out",
+                    str(args.out / "msv"),
+                    "--max-p",
+                    args.max_p,
+                    "--dbs",
+                    str(mask),
+                ]
+                + (["--gpu", "--gpu-cpu-threads", "0"] if args.gpu else [])
+                + [str(args.out / label / "query.hmm") for label in group],
+                stderr=f,
+                check=True,
+            )
+        msv_seconds += time.time() - t0
+        log(f"msv: {time.time() - t0:.0f} s")
+        futures += [
+            ex.submit(search, args, meta, label, db) for label in group for db in dbs
+        ]
+    results = [f.result() for f in futures]
+    ex.shutdown()
     total = time.time() - t_start
     summary = dict(
         msv_seconds=round(msv_seconds, 1),
         total_seconds=round(total, 1),
+        gpu=args.gpu,
         jobs=args.jobs,
         cpu_per_job=args.cpu,
         max_p=args.max_p,

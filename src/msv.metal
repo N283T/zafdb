@@ -1,5 +1,8 @@
 // HMMER3 8-bit MSV filter, one SIMD-group (32 threads) per target.
 //
+// Targets are chunk-local indices listed in `sel` (the selected databases'
+// sequences); `starts` holds the residue offsets of all ids in the chunk.
+//
 // Defined by the host when compiling: CELLS (DP cells per thread),
 // TG_COSTS (1 to copy the cost table to threadgroup memory) and optionally
 // DPT (the integer type of DP values, default uint).
@@ -26,6 +29,7 @@ kernel void msv(device const uchar* res [[buffer(0)]],
                 device ushort* out [[buffer(4)]],
                 device atomic_uint* counter [[buffer(5)]],
                 constant Params& p [[buffer(6)]],
+                device const uint* sel [[buffer(7)]],
                 ushort lane [[thread_index_in_simdgroup]],
                 ushort tid [[thread_index_in_threadgroup]],
                 ushort tg_size [[threads_per_threadgroup]])
@@ -47,8 +51,9 @@ kernel void msv(device const uchar* res [[buffer(0)]],
     if (lane == 0) s = p.first + atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
     s = simd_broadcast(s, 0);
     if (s >= p.n) return;
-    const uint a = starts[s];
-    const uint b = starts[s + 1];
+    const uint li = sel[s];
+    const uint a = starts[li];
+    const uint b = starts[li + 1];
     const dp_t tjbm = dp_t((uint(tjb_table[b - a]) + p.tbm) & 255u);
     dp_t dp[CELLS];
     for (uint j = 0; j < CELLS; j++) dp[j] = 0;
@@ -86,6 +91,6 @@ kernel void msv(device const uchar* res [[buffer(0)]],
       const dp_t m = max(base, xj);
       xb = m > tjbm ? dp_t(m - tjbm) : dp_t(0);
     }
-    if (lane == 0) out[s] = ovf ? ushort(0xFFFF) : ushort(xj);
+    if (lane == 0) out[li] = ovf ? ushort(0xFFFF) : ushort(xj);
   }
 }
