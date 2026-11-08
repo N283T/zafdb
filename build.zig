@@ -10,6 +10,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    if (target.result.os.tag == .macos) {
+        exe_mod.linkFramework("Metal", .{});
+        exe_mod.linkFramework("Foundation", .{});
+        exe_mod.linkSystemLibrary("objc", .{});
+    }
     const exe = b.addExecutable(.{ .name = "zafdb", .root_module = exe_mod });
     b.installArtifact(exe);
 

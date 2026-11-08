@@ -9,6 +9,7 @@ const Io = std.Io;
 const hmm_mod = @import("hmm.zig");
 const msv = @import("msv.zig");
 const Mapped = @import("mapped.zig").Mapped;
+const gpu_scan = @import("gpu_scan.zig");
 
 pub const Options = struct {
     db_dir: []const u8,
@@ -20,6 +21,37 @@ pub const Options = struct {
     db_mask: u8 = 0xFF,
     chunk: usize = 1 << 16,
     input_io: InputIo = .read,
+    /// Also score on the GPU (Metal). GPU and CPU workers claim chunks
+    /// from the same id counter.
+    gpu: bool = false,
+    /// CPU worker threads alongside the GPU (one core drives the GPU).
+    cpu_with_gpu: usize = 0,
+};
+
+/// Runs the GPU scan on its own thread, sharing the chunk counter.
+const GpuRunner = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    shared: *Shared,
+    pass: []std.ArrayList(u32),
+    log: *Io.Writer,
+    result: gpu_scan.Result = .{},
+    err: ?anyerror = null,
+
+    fn run(self: *GpuRunner) void {
+        const sh = self.shared;
+        // The GPU path logs only at setup; give it a private writer so that
+        // it does not race with the progress output of the main thread.
+        var buf: [4096]u8 = undefined;
+        var w = Io.File.stderr().writerStreaming(self.io, &buf);
+        self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.res_file, sh.off, sh.mask, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_seqs, &w.interface) catch |e| {
+            self.err = e;
+            w.interface.flush() catch {};
+            // Let the CPU workers finish the remaining ids.
+            return;
+        };
+        w.interface.flush() catch {};
+    }
 };
 
 /// How workers obtain residues. `mmap` faults pages in on demand, which
@@ -114,9 +146,7 @@ const Worker = struct {
     fn readRange(self: *Worker, a: u64, b: u64, lo: u64) !void {
         if (a == b) return;
         const sh = self.shared;
-        const dst = self.buf.items[a - lo .. b - lo];
-        const got = try sh.res_file.readPositionalAll(sh.io, dst, a);
-        if (got != dst.len) return error.ShortRead;
+        try @import("mapped.zig").readAllAt(sh.io, sh.res_file, self.buf.items[a - lo .. b - lo], a);
     }
 
     const Target = struct { seq: []const u8, id: u32 };
@@ -235,7 +265,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     const t0 = Io.Clock.awake.now(io);
     const threads = try gpa.alloc(std.Thread, n_threads);
     defer gpa.free(threads);
-    for (workers, threads) |*w, *t| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    var gpu: GpuRunner = .{ .gpa = gpa, .io = io, .shared = &shared, .pass = undefined, .log = log };
+    var gpu_thread: ?std.Thread = null;
+    if (opts.gpu) {
+        gpu.pass = try gpa.alloc(std.ArrayList(u32), profiles.len);
+        for (gpu.pass) |*l| l.* = .empty;
+        gpu_thread = try std.Thread.spawn(.{}, GpuRunner.run, .{&gpu});
+    }
+    defer if (opts.gpu) {
+        for (gpu.pass) |*l| l.deinit(gpa);
+        gpa.free(gpu.pass);
+    };
+    const cpu_threads = if (opts.gpu) @min(opts.cpu_with_gpu, n_threads) else n_threads;
+    for (workers[0..cpu_threads], threads[0..cpu_threads]) |*w, *t| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
 
     // Progress until all chunks are claimed and finished.
     var last_report: usize = 0;
@@ -249,9 +291,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
             try log.flush();
         }
     }
-    for (threads) |t| t.join();
+    for (threads[0..cpu_threads]) |t| t.join();
+    if (gpu_thread) |t| t.join();
     const elapsed = secondsSince(io, t0);
     for (workers) |w| if (w.err) |e| return e;
+    if (gpu.err) |e| return e;
+    if (opts.gpu) {
+        try log.print("msv: GPU took {d} chunks ({d} sequences), first read {d:.1} s, waited for reads {d:.1} s, kernel {d:.1} s\n", .{ gpu.result.chunks, gpu.result.scored, gpu.result.read_seconds, gpu.result.read_wait_seconds, gpu.result.gpu_seconds });
+    }
 
     var out = cwd.openDir(io, opts.out_dir, .{}) catch |e| switch (e) {
         error.FileNotFound => blk: {
@@ -272,6 +319,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         io_ns += w.io_ns;
         compute_ns += w.compute_ns;
     }
+    residues += gpu.result.residues;
+    scored += gpu.result.scored;
     const io_s = @as(f64, @floatFromInt(io_ns)) / 1e9;
     const compute_s = @as(f64, @floatFromInt(compute_ns)) / 1e9;
     var total_cells: f64 = 0;
@@ -284,6 +333,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         var merged: std.ArrayList(u32) = .empty;
         defer merged.deinit(gpa);
         for (workers) |w| try merged.appendSlice(gpa, w.pass[qi].items);
+        if (opts.gpu) try merged.appendSlice(gpa, gpu.pass[qi].items);
         std.mem.sortUnstable(u32, merged.items, {}, lessU32);
         var name_buf: [256]u8 = undefined;
         const fname = try std.fmt.bufPrint(&name_buf, "{s}.pass", .{p.name});

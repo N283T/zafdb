@@ -23,3 +23,16 @@ pub const Mapped = struct {
         return std.mem.readInt(u64, self.bytes[i * 8 ..][0..8], .little);
     }
 };
+
+/// Positional read of `dst.len` bytes in pieces of at most 1 GiB; macOS
+/// rejects single reads of 2 GiB or more.
+pub fn readAllAt(io: Io, file: Io.File, dst: []u8, offset: u64) !void {
+    const piece = 1 << 30;
+    var done: usize = 0;
+    while (done < dst.len) {
+        const n = @min(piece, dst.len - done);
+        const got = try file.readPositionalAll(io, dst[done..][0..n], offset + done);
+        if (got != n) return error.ShortRead;
+        done += n;
+    }
+}

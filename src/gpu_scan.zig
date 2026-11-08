@@ -1,0 +1,337 @@
+//! MSV scan on the GPU (Metal), producing the same pass sets as the CPU scan.
+//!
+//! One SIMD-group of 32 threads scores one target. Thread t holds model
+//! positions t*CELLS .. t*CELLS+CELLS-1 of the DP row in registers; the
+//! diagonal predecessor of its first cell comes from thread t-1 through
+//! simd_shuffle_up, and the row maximum through simd_max. The arithmetic is
+//! HMMER's saturating byte arithmetic carried in 32-bit integers, so the
+//! final byte J score equals the CPU kernel's exactly.
+//!
+//! Everything that involves floating point stays on the CPU: the per-length
+//! J->B cost (`tjb`) and the per-length minimum passing byte score are
+//! precomputed tables, so the GPU only does integer work.
+
+const std = @import("std");
+const Io = std.Io;
+const metal = @import("metal.zig");
+const msv = @import("msv.zig");
+const Mapped = @import("mapped.zig").Mapped;
+
+const n_codes = 29;
+const simd_width = 32;
+
+/// Metal source of the kernel; CELLS is defined per query when compiling.
+const kernel_source = @embedFile("msv.metal");
+
+const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
+
+/// A query compiled for the GPU.
+const GpuQuery = struct {
+    profile: *const msv.Profile,
+    cells: usize,
+    pipeline: metal.Pipeline,
+    costs: metal.Buffer,
+    /// Minimum passing byte J score per target length.
+    min_xj: std.ArrayList(u16) = .empty,
+};
+
+pub const Result = struct {
+    residues: u64 = 0,
+    scored: u64 = 0,
+    gpu_seconds: f64 = 0,
+    read_seconds: f64 = 0,
+    /// Time the GPU thread waited for the prefetching reader.
+    read_wait_seconds: f64 = 0,
+    chunks: u64 = 0,
+};
+
+pub fn scan(
+    gpa: std.mem.Allocator,
+    io: Io,
+    profiles: []const msv.Profile,
+    res_file: Io.File,
+    off: Mapped,
+    mask: []const u8,
+    db_mask: u8,
+    max_p: f64,
+    pass: []std.ArrayList(u32),
+    /// Shared with CPU workers: the next unclaimed id, and the count of ids
+    /// finished.
+    next: *std.atomic.Value(usize),
+    done: *std.atomic.Value(usize),
+    log: *Io.Writer,
+) !Result {
+    var dev = try metal.Device.init();
+    defer dev.deinit();
+    try log.print("msv: GPU {s}\n", .{dev.name()});
+
+    const queries = try gpa.alloc(GpuQuery, profiles.len);
+    defer gpa.free(queries);
+    var built: usize = 0;
+    defer for (queries[0..built]) |*q| {
+        q.pipeline.deinit();
+        q.costs.deinit();
+        q.min_xj.deinit(gpa);
+    };
+    for (profiles, queries) |*p, *q| {
+        const cells = (p.m + simd_width - 1) / simd_width;
+        const tg_costs: u8 = if (1 == 1 and n_codes * cells * simd_width <= 28 * 1024) 1 else 0;
+        const src = try std.fmt.allocPrintSentinel(gpa, "#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ cells, tg_costs, kernel_source }, 0);
+        defer gpa.free(src);
+        var pipeline = try dev.pipeline(src, "msv", log);
+        errdefer pipeline.deinit();
+        const stride = cells * simd_width;
+        var costs = try dev.buffer(n_codes * stride);
+        const c = costs.contents()[0 .. n_codes * stride];
+        @memset(c, 255);
+        for (0..n_codes) |x| @memcpy(c[x * stride ..][0..p.m], p.costs[x * p.mp ..][0..p.m]);
+        q.* = .{ .profile = p, .cells = cells, .pipeline = pipeline, .costs = costs };
+        built += 1;
+    }
+
+    var st: State = .{
+        .gpa = gpa,
+        .io = io,
+        .dev = &dev,
+        .queries = queries,
+        .off = off,
+        .mask = mask,
+        .db_mask = db_mask,
+        .max_p = max_p,
+        .pass = pass,
+        .log = log,
+        .starts = try dev.buffer((chunk_ids + 1) * 4),
+        .out = try dev.buffer(chunk_ids * 2),
+        .counter = try dev.buffer(max_dispatches * 4),
+    };
+    defer st.deinit();
+
+    // Double buffering: a helper thread reads the next chunk while the GPU
+    // scores the current one.
+    const n = mask.len;
+    var bufs: [2][]align(std.heap.page_size_min) u8 = .{ &.{}, &.{} };
+    defer for (bufs) |b| if (b.len > 0) std.heap.page_allocator.free(b);
+    var cur = claim(next, n) orelse return st.result;
+    {
+        const t0 = Io.Clock.awake.now(io);
+        try ensure(&bufs[0], cur.bytes(off));
+        var r: Reader = .{ .io = io, .file = res_file, .off = off, .mask = mask, .db_mask = db_mask, .range = cur, .buf = bufs[0] };
+        r.run();
+        if (r.err) |e| return e;
+        st.result.read_seconds += secondsBetween(t0, Io.Clock.awake.now(io));
+    }
+    var idx: usize = 0;
+    while (true) {
+        const nxt = claim(next, n);
+        var reader: Reader = undefined;
+        var thread: ?std.Thread = null;
+        if (nxt) |r| {
+            try ensure(&bufs[idx ^ 1], r.bytes(off));
+            reader = .{ .io = io, .file = res_file, .off = off, .mask = mask, .db_mask = db_mask, .range = r, .buf = bufs[idx ^ 1] };
+            thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+        }
+        try st.process(cur, bufs[idx]);
+        _ = done.fetchAdd(cur.end - cur.start, .monotonic);
+        if (thread) |t| {
+            const w0 = Io.Clock.awake.now(io);
+            t.join();
+            st.result.read_wait_seconds += secondsBetween(w0, Io.Clock.awake.now(io));
+            if (reader.err) |e| {
+                try log.print("msv: GPU read of ids {d}..{d} failed: {t}\n", .{ reader.range.start, reader.range.end, e });
+                return e;
+            }
+        }
+        cur = nxt orelse break;
+        idx ^= 1;
+    }
+    return st.result;
+}
+
+const chunk_ids: usize = 1 << 20;
+const max_dispatches = 4096;
+/// DP cells per dispatch; keeps each command buffer to a few milliseconds.
+const cells_per_dispatch: u64 = 1_000_000_000;
+
+const Range = struct {
+    start: usize,
+    end: usize,
+
+    fn bytes(self: Range, off: Mapped) u64 {
+        return off.u64At(self.end) - off.u64At(self.start);
+    }
+};
+
+fn claim(next: *std.atomic.Value(usize), n: usize) ?Range {
+    const start = next.fetchAdd(chunk_ids, .monotonic);
+    if (start >= n) return null;
+    return .{ .start = start, .end = @min(n, start + chunk_ids) };
+}
+
+fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64) !void {
+    if (bytes > std.math.maxInt(u32)) return error.ChunkTooLarge;
+    const need = std.mem.alignForward(usize, @max(bytes, 1), std.heap.pageSize());
+    if (buf.len >= need) return;
+    if (buf.len > 0) std.heap.page_allocator.free(buf.*);
+    buf.* = &.{};
+    buf.* = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), need);
+}
+
+const Reader = struct {
+    io: Io,
+    file: Io.File,
+    off: Mapped,
+    mask: []const u8,
+    db_mask: u8,
+    range: Range,
+    buf: []u8,
+    err: ?anyerror = null,
+
+    fn run(self: *Reader) void {
+        readSelected(self.io, self.file, self.off, self.mask, self.db_mask, self.range.start, self.range.end, self.off.u64At(self.range.start), self.buf) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+const State = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    dev: *const metal.Device,
+    queries: []GpuQuery,
+    off: Mapped,
+    mask: []const u8,
+    db_mask: u8,
+    max_p: f64,
+    pass: []std.ArrayList(u32),
+    log: *Io.Writer,
+    starts: metal.Buffer,
+    out: metal.Buffer,
+    counter: metal.Buffer,
+    tjb_buf: ?metal.Buffer = null,
+    tjb_len: usize = 0,
+    result: Result = .{},
+
+    fn deinit(self: *State) void {
+        self.starts.deinit();
+        self.out.deinit();
+        self.counter.deinit();
+        if (self.tjb_buf) |*t| t.deinit();
+    }
+
+    /// Score chunk `r`, whose residues are in `buf`, against every query.
+    fn process(self: *State, r: Range, buf: []align(std.heap.page_size_min) u8) !void {
+        const io = self.io;
+        const start = r.start;
+        const end = r.end;
+        const count = end - start;
+        const lo = self.off.u64At(start);
+        var res = try self.dev.wrap(buf);
+        defer res.deinit();
+
+        // Unselected targets were not read and score garbage (the kernel
+        // clamps residue codes, so this stays in bounds); their results are
+        // ignored below.
+        const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
+        var max_len: usize = 0;
+        for (start..end + 1) |id| st[id - start] = @intCast(self.off.u64At(id) - lo);
+        for (0..count) |i| max_len = @max(max_len, st[i + 1] - st[i]);
+        if (max_len + 1 > self.tjb_len) {
+            if (self.tjb_buf) |*t| t.deinit();
+            self.tjb_buf = null;
+            self.tjb_len = std.mem.alignForward(usize, max_len + 1, 1 << 16);
+            self.tjb_buf = try self.dev.buffer(self.tjb_len);
+            const t = self.tjb_buf.?.contents();
+            for (0..self.tjb_len) |l| t[l] = msv.Profile.tjbFor(l);
+        }
+
+        for (self.queries, self.pass) |*q, *list| {
+            const p = q.profile;
+            while (q.min_xj.items.len <= max_len) {
+                try q.min_xj.append(self.gpa, p.minPassingXj(q.min_xj.items.len, self.max_p));
+            }
+            const budget = @max(1, cells_per_dispatch / p.m);
+            var params_list: [max_dispatches]Params = undefined;
+            var dispatches: [max_dispatches]metal.Dispatch = undefined;
+            var args_list: [max_dispatches][7]metal.Arg = undefined;
+            var nd: usize = 0;
+            var first: usize = 0;
+            while (first < count) {
+                var last = first;
+                var acc: u64 = 0;
+                while (last < count and (acc < budget or last == first)) : (last += 1) acc += st[last + 1] - st[last];
+                if (nd == max_dispatches) return error.ChunkTooLarge;
+                params_list[nd] = .{
+                    .first = @intCast(first),
+                    .n = @intCast(last),
+                    .stride = @intCast(q.cells * simd_width),
+                    .bias = p.bias,
+                    .tbm = p.tbm,
+                    .tec = p.tec,
+                    .base = msv.base,
+                    .overflow = 255 - @as(u32, p.bias),
+                };
+                args_list[nd] = .{
+                    .{ .buffer = &res },
+                    .{ .buffer = &self.starts },
+                    .{ .buffer = &q.costs },
+                    .{ .buffer = &self.tjb_buf.? },
+                    .{ .buffer = &self.out },
+                    .{ .buffer_at = .{ .buf = &self.counter, .offset = nd * 4 } },
+                    .{ .bytes = std.mem.asBytes(&params_list[nd]) },
+                };
+                dispatches[nd] = .{ .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
+                nd += 1;
+                first = last;
+            }
+            @memset(self.counter.contents()[0 .. nd * 4], 0);
+            const g0 = Io.Clock.awake.now(io);
+            try metal.runAll(self.dev, &q.pipeline, dispatches[0..nd], self.log);
+            self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
+            const xs: [*]const u16 = @ptrCast(@alignCast(self.out.contents()));
+            for (0..count) |i| {
+                const id = start + i;
+                if (self.mask[id] & self.db_mask == 0) continue;
+                const len = st[i + 1] - st[i];
+                if (len == 0) continue;
+                const xj = xs[i];
+                if (xj == 0xFFFF or xj >= q.min_xj.items[len]) try list.append(self.gpa, @intCast(id));
+            }
+        }
+        for (0..count) |i| {
+            if (self.mask[start + i] & self.db_mask == 0) continue;
+            const len = st[i + 1] - st[i];
+            if (len == 0) continue;
+            self.result.residues += len;
+            self.result.scored += 1;
+        }
+        self.result.chunks += 1;
+    }
+};
+
+fn readSelected(io: Io, file: Io.File, off: Mapped, mask: []const u8, db_mask: u8, start: usize, end: usize, lo: u64, buf: []u8) !void {
+    const max_gap = 1 << 20;
+    var run_a: ?u64 = null;
+    var run_b: u64 = 0;
+    for (start..end) |id| {
+        if (mask[id] & db_mask == 0) continue;
+        const a = off.u64At(id);
+        const b = off.u64At(id + 1);
+        if (run_a != null and a <= run_b + max_gap) {
+            run_b = b;
+            continue;
+        }
+        if (run_a) |ra| try readRange(io, file, ra, run_b, lo, buf);
+        run_a = a;
+        run_b = b;
+    }
+    if (run_a) |ra| try readRange(io, file, ra, run_b, lo, buf);
+}
+
+fn readRange(io: Io, file: Io.File, a: u64, b: u64, lo: u64, buf: []u8) !void {
+    if (a == b) return;
+    try @import("mapped.zig").readAllAt(io, file, buf[a - lo .. b - lo], a);
+}
+
+fn secondsBetween(a: Io.Timestamp, b: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(a.durationTo(b).toNanoseconds())) / 1e9;
+}

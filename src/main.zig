@@ -14,7 +14,7 @@ const usage =
     \\  zafdb [--passive-io] COMMAND ...
     \\  zafdb build --out DIR [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
     \\  zafdb dump DIR NAME
-    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs MASK] [--input-io read|mmap] QUERY.hmm ...
+    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs MASK] [--input-io read|mmap] [--gpu] QUERY.hmm ...
     \\  zafdb extract DIR NAME PASSFILE
     \\
     \\--passive-io:
@@ -39,6 +39,10 @@ const usage =
     \\  --max-p P     P-value cutoff (default 0.001, 2x looser than AF3's F1)
     \\  --threads N   Worker threads (default: all CPUs)
     \\  --dbs MASK    Only score sequences in these databases (bit mask)
+    \\  --gpu         Also score on the GPU (Metal, macOS); GPU and CPU
+    \\                workers share the work
+    \\  --gpu-cpu-threads N  CPU workers alongside the GPU (default: CPUs - 1;
+    \\                0 for GPU only)
     \\  --input-io M  read (default): large positional reads per chunk;
     \\                mmap: page faults on demand (slow once seq.res exceeds
     \\                the page cache)
@@ -112,11 +116,17 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
     var opts: scan.Options = .{ .db_dir = "", .out_dir = "", .hmm_paths = &.{} };
     var hmms: std.ArrayList([]const u8) = .empty;
     defer hmms.deinit(gpa);
+    var gpu_cpu_set = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         const takes_value = std.mem.eql(u8, a, "--db") or std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--max-p") or
-            std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "--dbs") or std.mem.eql(u8, a, "--input-io");
+            std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "--dbs") or std.mem.eql(u8, a, "--input-io") or
+            std.mem.eql(u8, a, "--gpu-cpu-threads");
+        if (std.mem.eql(u8, a, "--gpu")) {
+            opts.gpu = true;
+            continue;
+        }
         if (!takes_value) {
             try hmms.append(gpa, a);
             continue;
@@ -128,6 +138,9 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
             opts.max_p = std.fmt.parseFloat(f64, v) catch return usageError(stderr, "bad --max-p");
         } else if (std.mem.eql(u8, a, "--threads")) {
             opts.threads = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --threads");
+        } else if (std.mem.eql(u8, a, "--gpu-cpu-threads")) {
+            opts.cpu_with_gpu = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --gpu-cpu-threads");
+            gpu_cpu_set = true;
         } else if (std.mem.eql(u8, a, "--input-io")) {
             opts.input_io = std.meta.stringToEnum(scan.InputIo, v) orelse return usageError(stderr, "--input-io must be read or mmap");
         } else {
@@ -136,6 +149,10 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
     }
     if (opts.db_dir.len == 0 or opts.out_dir.len == 0 or hmms.items.len == 0) return usageError(stderr, "msv needs --db, --out and at least one query");
     opts.hmm_paths = hmms.items;
+    if (opts.gpu and !gpu_cpu_set) {
+        const cpus = if (opts.threads > 0) opts.threads else try std.Thread.getCpuCount();
+        opts.cpu_with_gpu = cpus -| 1;
+    }
     scan.run(gpa, io, opts, stderr) catch |err| {
         try stderr.print("error: msv failed: {t}\n", .{err});
         try stderr.flush();

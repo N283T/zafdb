@@ -18,7 +18,7 @@ const K = @import("hmm.zig").K;
 pub const lanes = 16;
 const V = @Vector(lanes, u8);
 const n_codes = alphabet.symbols.len;
-const base: u8 = 190;
+pub const base: u8 = 190;
 const scale: f32 = @floatCast(3.0 / std.math.ln2);
 
 /// diag lane 0 takes the last lane of the previous block, lanes 1.. take
@@ -158,13 +158,39 @@ pub const Profile = struct {
         }
     };
 
+    /// Byte cost of the J->B / N->B / C->T transition for a target of `len`.
+    pub fn tjbFor(len: usize) u8 {
+        const l: f32 = @floatFromInt(len);
+        return unbiasedByteify(@log(3.0 / (l + 3.0)));
+    }
+
+    /// Raw score in nats from the final byte J score.
+    pub fn rawFromBytes(xj: u8, tjb: u8) f32 {
+        const raw: f32 = @as(f32, @floatFromInt(@as(i32, xj) - tjb)) - @as(f32, @floatFromInt(base));
+        return raw / scale - 3.0;
+    }
+
+    /// Smallest final byte J score whose P-value is at most `max_p` for a
+    /// target of `len` (256 if none). The P-value increases monotonically
+    /// as the score falls, so `xj >= minPassingXj(len)` is the same test as
+    /// `pvalue(rawFromBytes(xj, tjb), len) <= max_p`.
+    pub fn minPassingXj(self: *const Profile, len: usize, max_p: f64) u16 {
+        const tjb = tjbFor(len);
+        var lo: u16 = 0;
+        var hi: u16 = 256;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.pvalue(rawFromBytes(@intCast(mid), tjb), len) <= max_p) hi = mid else lo = mid + 1;
+        }
+        return lo;
+    }
+
     pub fn begin(self: *const Profile, slot: *Slot, seq: []const u8, tag: u32) void {
-        const len: f32 = @floatFromInt(seq.len);
         slot.seq = seq;
         slot.i = 0;
         slot.tag = tag;
         slot.overflow = false;
-        slot.tjb = unbiasedByteify(@log(3.0 / (len + 3.0)));
+        slot.tjb = tjbFor(seq.len);
         slot.tjbm = slot.tjb +% self.tbm;
         slot.xj = 0;
         slot.xb = base -| slot.tjbm;
@@ -205,8 +231,7 @@ pub const Profile = struct {
     pub fn finish(self: *const Profile, slot: *const Slot) f32 {
         _ = self;
         if (slot.overflow) return std.math.inf(f32);
-        const raw: f32 = @as(f32, @floatFromInt(@as(i32, slot.xj) - slot.tjb)) - @as(f32, @floatFromInt(base));
-        return raw / scale - 3.0;
+        return rawFromBytes(slot.xj, slot.tjb);
     }
 
     /// Raw MSV score of one sequence (see `finish`).
@@ -234,6 +259,27 @@ pub fn gumbelSurv(x: f64, mu: f64, lambda: f64) f64 {
     const ey = -@exp(-y);
     if (@abs(ey) < std.math.floatEps(f64)) return -ey;
     return 1 - @exp(ey);
+}
+
+test "minPassingXj agrees with pvalue" {
+    const gpa = std.testing.allocator;
+    const m = 50;
+    const mat = try gpa.alloc(f32, m * K);
+    defer gpa.free(mat);
+    for (0..m) |k| for (0..K) |x| {
+        mat[k * K + x] = if (x == k % K) 0.62 else 0.02;
+    };
+    const hmm: Hmm = .{ .name = @constCast("t"), .m = m, .mat = mat, .bg = @splat(0.05), .msv_mu = -8.0, .msv_lambda = 0.7 };
+    var p = try Profile.init(gpa, &hmm);
+    defer p.deinit(gpa);
+    for ([_]usize{ 1, 10, 150, 999, 40000 }) |len| {
+        const t = p.minPassingXj(len, 1e-3);
+        const tjb = Profile.tjbFor(len);
+        for (0..256) |xj| {
+            const pass = p.pvalue(Profile.rawFromBytes(@intCast(xj), tjb), len) <= 1e-3;
+            try std.testing.expectEqual(pass, xj >= t);
+        }
+    }
 }
 
 test "identical target scores far better than a random one" {
