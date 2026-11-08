@@ -5,28 +5,11 @@ const std = @import("std");
 const Io = std.Io;
 const alphabet = @import("alphabet.zig");
 
-const Mapped = struct {
-    bytes: []align(std.heap.page_size_min) const u8,
+const Mapped = @import("mapped.zig").Mapped;
 
-    fn open(io: Io, dir: Io.Dir, name: []const u8) !Mapped {
-        const file = try dir.openFile(io, name, .{});
-        defer file.close(io);
-        const size = (try file.stat(io)).size;
-        if (size == 0) return .{ .bytes = &.{} };
-        const bytes = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-        return .{ .bytes = bytes };
-    }
-
-    fn close(self: Mapped) void {
-        if (self.bytes.len > 0) std.posix.munmap(self.bytes);
-    }
-
-    fn u64At(self: Mapped, i: usize) u64 {
-        return std.mem.readInt(u64, self.bytes[i * 8 ..][0..8], .little);
-    }
-};
-
-pub fn dump(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, name: []const u8, out: *Io.Writer) !void {
+/// Write every record of database `name`, or only those whose sequence id
+/// is set in `filter`, in source order. Returns the number written.
+pub fn dump(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, name: []const u8, filter: ?*const std.DynamicBitSetUnmanaged, out: *Io.Writer) !u64 {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
 
@@ -36,40 +19,45 @@ pub fn dump(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, name: []const 
     defer res.close();
 
     var name_buf: [96]u8 = undefined;
-    const ids_file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "db.{s}.ids", .{name}), .{});
-    defer ids_file.close(io);
-    const hdroff_file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "db.{s}.hdroff", .{name}), .{});
-    defer hdroff_file.close(io);
-    const hdr_file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "db.{s}.hdr", .{name}), .{});
-    defer hdr_file.close(io);
+    const ids = try Mapped.open(io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.ids", .{name}));
+    defer ids.close();
+    const hdroff = try Mapped.open(io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.hdroff", .{name}));
+    defer hdroff.close();
+    const hdr = try Mapped.open(io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.hdr", .{name}));
+    defer hdr.close();
 
-    const n_records = (try ids_file.stat(io)).size / 4;
-    const bufs = try gpa.alloc(u8, 3 << 20);
-    defer gpa.free(bufs);
-    var ids_reader = ids_file.reader(io, bufs[0 .. 1 << 20]);
-    var hdroff_reader = hdroff_file.reader(io, bufs[1 << 20 .. 2 << 20]);
-    var hdr_reader = hdr_file.reader(io, bufs[2 << 20 ..]);
-    const ids_r = &ids_reader.interface;
-    const hdroff_r = &hdroff_reader.interface;
-    const hdr_r = &hdr_reader.interface;
+    const n_records = ids.bytes.len / 4;
+    if (hdroff.bytes.len != (n_records + 1) * 8) return error.InconsistentDatabase;
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
-    var prev = try hdroff_r.takeInt(u64, .little);
-    for (0..n_records) |_| {
-        const id = try ids_r.takeInt(u32, .little);
-        const next = try hdroff_r.takeInt(u64, .little);
+    var written: u64 = 0;
+    for (0..n_records) |r| {
+        const id = std.mem.readInt(u32, ids.bytes[r * 4 ..][0..4], .little);
+        if (filter) |f| if (id >= f.bit_length or !f.isSet(id)) continue;
         try out.writeByte('>');
-        try hdr_r.streamExact64(out, next - prev);
+        try out.writeAll(hdr.bytes[hdroff.u64At(r)..hdroff.u64At(r + 1)]);
         try out.writeByte('\n');
-        prev = next;
-
-        const start = off.u64At(id);
-        const end = off.u64At(@as(usize, id) + 1);
-        const codes = res.bytes[start..end];
+        const codes = res.bytes[off.u64At(id)..off.u64At(@as(usize, id) + 1)];
         try text.resize(gpa, codes.len);
         for (codes, text.items) |c, *t| t.* = alphabet.decode(c);
         try out.writeAll(text.items);
         try out.writeByte('\n');
+        written += 1;
     }
+    return written;
+}
+
+/// Load a `.pass` file (sorted u32 ids) into a bitset over `n` sequences.
+pub fn loadPass(gpa: std.mem.Allocator, io: Io, path: []const u8, n: usize) !std.DynamicBitSetUnmanaged {
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(bytes);
+    var set = try std.DynamicBitSetUnmanaged.initEmpty(gpa, n);
+    var i: usize = 0;
+    while (i + 4 <= bytes.len) : (i += 4) {
+        const id = std.mem.readInt(u32, bytes[i..][0..4], .little);
+        if (id >= n) return error.InconsistentDatabase;
+        set.set(id);
+    }
+    return set;
 }

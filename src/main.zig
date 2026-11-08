@@ -1,16 +1,26 @@
 //! zafdb: build and inspect merged binary protein databases for AF3 searches.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const build_db = @import("build_db.zig");
 const dump = @import("dump.zig");
+const scan = @import("scan.zig");
 
 const usage =
     \\zafdb - merged binary protein databases for AF3 MSA searches
     \\
     \\usage:
+    \\  zafdb [--passive-io] COMMAND ...
     \\  zafdb build --out DIR [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
     \\  zafdb dump DIR NAME
+    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs MASK] [--input-io read|mmap] QUERY.hmm ...
+    \\  zafdb extract DIR NAME PASSFILE
+    \\
+    \\--passive-io:
+    \\  macOS: make this process's disk I/O passive (IOPOL_PASSIVE) so it does
+    \\  not throttle lower-priority I/O such as an on-access file scanner's
+    \\  (Microsoft Defender), which file opens wait for. No effect elsewhere.
     \\
     \\build:
     \\  Merge up to 8 protein FASTA files into DIR (must not exist). Identical
@@ -21,6 +31,21 @@ const usage =
     \\
     \\dump:
     \\  Write database NAME of DIR to stdout as FASTA, one line per sequence.
+    \\
+    \\msv:
+    \\  Score every unique sequence against each query profile (HMMER3 text
+    \\  format, e.g. from `hmmbuild --singlemx`) with an 8-bit MSV filter.
+    \\  Writes OUTDIR/<query>.pass (sorted u32 ids with P <= P) and msv.json.
+    \\  --max-p P     P-value cutoff (default 0.005, 10x looser than AF3's F1)
+    \\  --threads N   Worker threads (default: all CPUs)
+    \\  --dbs MASK    Only score sequences in these databases (bit mask)
+    \\  --input-io M  read (default): large positional reads per chunk;
+    \\                mmap: page faults on demand (slow once seq.res exceeds
+    \\                the page cache)
+    \\
+    \\extract:
+    \\  Write the records of database NAME whose sequence is in PASSFILE as
+    \\  FASTA to stdout, in source order.
     \\
 ;
 
@@ -43,18 +68,107 @@ pub fn main(init: std.process.Init) !u8 {
         return if (args.items.len == 0) 2 else 0;
     }
 
-    const cmd = args.items[0];
-    const rest = args.items[1..];
+    var argv = args.items;
+    if (std.mem.eql(u8, argv[0], "--passive-io")) {
+        usePassiveDiskIo();
+        argv = argv[1..];
+        if (argv.len == 0) return usageError(stderr, "missing command");
+    }
+    const cmd = argv[0];
+    const rest = argv[1..];
     if (std.mem.eql(u8, cmd, "build")) return runBuild(gpa, io, rest, stderr);
     if (std.mem.eql(u8, cmd, "dump")) {
         if (rest.len != 2) return usageError(stderr, "dump takes DIR and NAME");
         var out_buf: [1 << 20]u8 = undefined;
         var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
-        try dump.dump(gpa, io, rest[0], rest[1], &out_writer.interface);
+        _ = try dump.dump(gpa, io, rest[0], rest[1], null, &out_writer.interface);
         try out_writer.interface.flush();
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "extract")) {
+        if (rest.len != 3) return usageError(stderr, "extract takes DIR, NAME and PASSFILE");
+        const n = blk: {
+            var dir = try Io.Dir.cwd().openDir(io, rest[0], .{});
+            defer dir.close(io);
+            const f = try dir.openFile(io, "seq.mask", .{});
+            defer f.close(io);
+            break :blk (try f.stat(io)).size;
+        };
+        var set = try dump.loadPass(gpa, io, rest[2], n);
+        defer set.deinit(gpa);
+        var out_buf: [1 << 20]u8 = undefined;
+        var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
+        const written = try dump.dump(gpa, io, rest[0], rest[1], &set, &out_writer.interface);
+        try out_writer.interface.flush();
+        try stderr.print("extract: {d} records\n", .{written});
+        try stderr.flush();
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "msv")) return runMsv(gpa, io, rest, stderr);
     return usageError(stderr, "unknown command");
+}
+
+fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
+    var opts: scan.Options = .{ .db_dir = "", .out_dir = "", .hmm_paths = &.{} };
+    var hmms: std.ArrayList([]const u8) = .empty;
+    defer hmms.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const takes_value = std.mem.eql(u8, a, "--db") or std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--max-p") or
+            std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "--dbs") or std.mem.eql(u8, a, "--input-io");
+        if (!takes_value) {
+            try hmms.append(gpa, a);
+            continue;
+        }
+        i += 1;
+        if (i == args.len) return usageError(stderr, "option needs a value");
+        const v = args[i];
+        if (std.mem.eql(u8, a, "--db")) opts.db_dir = v else if (std.mem.eql(u8, a, "--out")) opts.out_dir = v else if (std.mem.eql(u8, a, "--max-p")) {
+            opts.max_p = std.fmt.parseFloat(f64, v) catch return usageError(stderr, "bad --max-p");
+        } else if (std.mem.eql(u8, a, "--threads")) {
+            opts.threads = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --threads");
+        } else if (std.mem.eql(u8, a, "--input-io")) {
+            opts.input_io = std.meta.stringToEnum(scan.InputIo, v) orelse return usageError(stderr, "--input-io must be read or mmap");
+        } else {
+            opts.db_mask = std.fmt.parseInt(u8, v, 0) catch return usageError(stderr, "bad --dbs");
+        }
+    }
+    if (opts.db_dir.len == 0 or opts.out_dir.len == 0 or hmms.items.len == 0) return usageError(stderr, "msv needs --db, --out and at least one query");
+    opts.hmm_paths = hmms.items;
+    scan.run(gpa, io, opts, stderr) catch |err| {
+        try stderr.print("error: msv failed: {t}\n", .{err});
+        try stderr.flush();
+        return 1;
+    };
+    return 0;
+}
+
+/// The macOS disk I/O policy calls of `<sys/resource.h>`.
+const darwin_iopolicy = struct {
+    const type_disk: c_int = 0; // IOPOL_TYPE_DISK
+    const scope_process: c_int = 0; // IOPOL_SCOPE_PROCESS
+    const passive: c_int = 2; // IOPOL_PASSIVE
+
+    extern "c" fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) c_int;
+    extern "c" fn getiopolicy_np(iotype: c_int, scope: c_int) c_int;
+};
+
+/// Keep this process's priority but stop it from throttling lower-priority
+/// disk I/O on the same device. On-access scanners read at that tier and the
+/// first open() of a file waits for their verdict, so a normal-tier process
+/// can slow down the scan it is waiting on (zsasa paper, Supplementary
+/// Note S2). A failure is ignored.
+fn usePassiveDiskIo() void {
+    if (builtin.os.tag == .macos) {
+        _ = darwin_iopolicy.setiopolicy_np(darwin_iopolicy.type_disk, darwin_iopolicy.scope_process, darwin_iopolicy.passive);
+    }
+}
+
+test "usePassiveDiskIo sets the passive policy on macOS" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    usePassiveDiskIo();
+    try std.testing.expectEqual(darwin_iopolicy.passive, darwin_iopolicy.getiopolicy_np(darwin_iopolicy.type_disk, darwin_iopolicy.scope_process));
 }
 
 fn usageError(stderr: *Io.Writer, msg: []const u8) !u8 {
@@ -104,4 +218,6 @@ test {
     _ = @import("alphabet.zig");
     _ = @import("fasta.zig");
     _ = @import("seqtable.zig");
+    _ = @import("hmm.zig");
+    _ = @import("msv.zig");
 }
