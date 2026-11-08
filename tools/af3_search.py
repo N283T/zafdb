@@ -211,7 +211,14 @@ def main():
     # CPU mode scores all queries in one pass. GPU mode runs one pass per
     # query so that each query's jackhmmer runs (on the CPU) overlap the
     # next query's GPU scan.
-    passes = [[label] for label in labels] if args.gpu else [labels]
+    # Longest model first: its jackhmmer runs, usually the heaviest, then
+    # overlap the shorter queries' GPU scans.
+    lengths = {
+        label: len(read_single_fasta(args.out / label / "query.fasta"))
+        for label in labels
+    }
+    by_length = sorted(labels, key=lambda label: -lengths[label])
+    passes = [[label] for label in by_length] if args.gpu else [labels]
     for group in passes:
         log(
             f"msv: {', '.join(group)} over {', '.join(dbs)}{' (GPU)' if args.gpu else ''}"
