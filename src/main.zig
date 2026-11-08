@@ -237,4 +237,5 @@ test {
     _ = @import("seqtable.zig");
     _ = @import("hmm.zig");
     _ = @import("msv.zig");
+    _ = @import("gpu_scan.zig");
 }

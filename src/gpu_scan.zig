@@ -20,8 +20,28 @@ const Mapped = @import("mapped.zig").Mapped;
 const n_codes = 29;
 const simd_width = 32;
 
-/// Metal source of the kernel; CELLS is defined per query when compiling.
-const kernel_source = @embedFile("msv.metal");
+/// Lanes per target. Fewer lanes with more cells each was faster on small
+/// BFD (M=42: 2.0 s with 4 lanes vs 5.2 s with 16; M=150: 4.0 s with 4 vs
+/// 6.0 s with 32; M=337: 8.7 s with 8, 8.8 s with 32, 10.4 s with 16), so
+/// use 4 lanes up to 48 cells each, then 8, then the whole SIMD-group.
+fn groupWidth(m: usize) usize {
+    const max_cells = 48;
+    if (m <= 4 * max_cells) return 4;
+    if (m <= 8 * max_cells) return 8;
+    return simd_width;
+}
+
+test "group width grows with the model" {
+    try std.testing.expectEqual(@as(usize, 4), groupWidth(42));
+    try std.testing.expectEqual(@as(usize, 4), groupWidth(150));
+    try std.testing.expectEqual(@as(usize, 8), groupWidth(337));
+    try std.testing.expectEqual(@as(usize, 32), groupWidth(2000));
+}
+
+/// Metal sources: one SIMD-group per target, and groups of W lanes per
+/// target for short models. CELLS (and W) are defined per query.
+const kernel_full = @embedFile("msv.metal");
+const kernel_grouped = @embedFile("msv_grouped.metal");
 
 const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
 
@@ -29,6 +49,8 @@ const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: 
 const GpuQuery = struct {
     profile: *const msv.Profile,
     cells: usize,
+    /// Lanes per target (a power of two dividing 32).
+    width: usize,
     pipeline: metal.Pipeline,
     costs: metal.Buffer,
     /// Minimum passing byte J score per target length.
@@ -74,20 +96,21 @@ pub fn scan(
         q.min_xj.deinit(gpa);
     };
     for (profiles, queries) |*p, *q| {
-        const cells = (p.m + simd_width - 1) / simd_width;
+        const w = groupWidth(p.m);
+        const cells = (p.m + w - 1) / w;
         // Measured on small BFD: threadgroup costs and 16-bit DP values were
         // each about 8% faster than device costs and 32-bit values.
-        const tg_costs: u8 = if (n_codes * cells * simd_width <= 28 * 1024) 1 else 0;
-        const src = try std.fmt.allocPrintSentinel(gpa, "#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ cells, tg_costs, kernel_source }, 0);
+        const tg_costs: u8 = if (n_codes * cells * w <= 28 * 1024) 1 else 0;
+        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, if (w == simd_width) kernel_full else kernel_grouped }, 0);
         defer gpa.free(src);
         var pipeline = try dev.pipeline(src, "msv", log);
         errdefer pipeline.deinit();
-        const stride = cells * simd_width;
+        const stride = cells * w;
         var costs = try dev.buffer(n_codes * stride);
         const c = costs.contents()[0 .. n_codes * stride];
         @memset(c, 255);
         for (0..n_codes) |x| @memcpy(c[x * stride ..][0..p.m], p.costs[x * p.mp ..][0..p.m]);
-        q.* = .{ .profile = p, .cells = cells, .pipeline = pipeline, .costs = costs };
+        q.* = .{ .profile = p, .cells = cells, .width = w, .pipeline = pipeline, .costs = costs };
         built += 1;
     }
 
@@ -276,7 +299,7 @@ const State = struct {
                 params_list[nd] = .{
                     .first = @intCast(first),
                     .n = @intCast(last),
-                    .stride = @intCast(q.cells * simd_width),
+                    .stride = @intCast(q.cells * q.width),
                     .bias = p.bias,
                     .tbm = p.tbm,
                     .tec = p.tec,
