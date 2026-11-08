@@ -14,7 +14,7 @@ pub const Options = struct {
     db_dir: []const u8,
     out_dir: []const u8,
     hmm_paths: []const []const u8,
-    max_p: f64 = 0.005,
+    max_p: f64 = 0.001,
     threads: usize = 0,
     /// Only score sequences present in at least one of these databases.
     db_mask: u8 = 0xFF,
@@ -87,6 +87,38 @@ const Worker = struct {
         }
     }
 
+    /// Fill the parts of `buf` (residues lo.. of ids start..end) that hold
+    /// selected sequences. Runs of selected sequences closer than `max_gap`
+    /// bytes are read together; with every database selected this is one
+    /// read for the whole chunk. Unselected parts are left unread.
+    fn readSelected(self: *Worker, start: usize, end: usize, lo: u64) !void {
+        const sh = self.shared;
+        const max_gap = 1 << 20;
+        var run_a: ?u64 = null;
+        var run_b: u64 = 0;
+        for (start..end) |id| {
+            if (sh.mask[id] & sh.opts.db_mask == 0) continue;
+            const a = sh.off.u64At(id);
+            const b = sh.off.u64At(id + 1);
+            if (run_a != null and a <= run_b + max_gap) {
+                run_b = b;
+                continue;
+            }
+            if (run_a) |ra| try self.readRange(ra, run_b, lo);
+            run_a = a;
+            run_b = b;
+        }
+        if (run_a) |ra| try self.readRange(ra, run_b, lo);
+    }
+
+    fn readRange(self: *Worker, a: u64, b: u64, lo: u64) !void {
+        if (a == b) return;
+        const sh = self.shared;
+        const dst = self.buf.items[a - lo .. b - lo];
+        const got = try sh.res_file.readPositionalAll(sh.io, dst, a);
+        if (got != dst.len) return error.ShortRead;
+    }
+
     const Target = struct { seq: []const u8, id: u32 };
 
     fn nextTarget(self: *Worker, next: *usize, end: usize, block: []const u8, lo: u64) ?Target {
@@ -122,8 +154,7 @@ const Worker = struct {
                 .mmap => sh.res[lo..hi],
                 .read => blk: {
                     try self.buf.resize(self.gpa, hi - lo);
-                    const got = try sh.res_file.readPositionalAll(sh.io, self.buf.items, lo);
-                    if (got != hi - lo) return error.ShortRead;
+                    try self.readSelected(start, end, lo);
                     break :blk self.buf.items;
                 },
             };

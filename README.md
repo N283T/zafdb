@@ -19,13 +19,14 @@ candidates to jackhmmer with `-Z` set to the original database size.
   base 190, saturating arithmetic) on the model `hmmbuild --singlemx` builds,
   which is the same model jackhmmer uses in its first iteration. On PDB
   seqres its pass set matched jackhmmer's exactly for three queries.
-- The default cutoff (`--max-p 0.005`) is ten times looser than AF3's
+- The default cutoff (`--max-p 0.001`) is twice as loose as AF3's
   `--F1 0.0005`, so jackhmmer re-applies the real filter to a superset.
 - Candidates are written in source order with their original headers.
 
 For three queries (42, 150 and 337 residues) against all four databases,
 the resulting `hits.tbl` and `hits.sto` were byte-identical to full jackhmmer
-runs in all 12 cases (`tools/hybrid_search.py`).
+runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
+--compare`).
 
 ## Commands
 
@@ -56,15 +57,19 @@ zafdb build --out /path/to/zafdb \
   uniprot=uniprot_all_2021_04.fa uniref90=uniref90_2022_05.fa \
   small_bfd=bfd-first_non_consensus_sequences.fasta mgnify=mgy_clusters_2022_05.fa
 
-hmmbuild --singlemx --amino q1.hmm q1.fasta
-zafdb --passive-io msv --db /path/to/zafdb --out msv q1.hmm q2.hmm
-zafdb extract /path/to/zafdb uniref90 msv/q1.pass > q1.uniref90.fa
-jackhmmer -N 1 --F1 0.0005 --F2 0.00005 --F3 0.0000005 -E 0.0001 --incE 0.0001 \
-  -Z <uniref90 records from meta.json> -A hits.sto --tblout hits.tbl q1.fasta q1.uniref90.fa
+python3 -I tools/af3_search.py --zafdb /path/to/zafdb --out run1 \
+  --query crbn_43_427=crbn.fasta --query zmym2_421_462=zmym2.fasta
 ```
 
-`tools/hybrid_search.py` runs the extract and jackhmmer steps for several
-queries and databases and compares the outputs with a reference run.
+`tools/af3_search.py` writes `run1/<label>/<db>/hits.sto` and `hits.tbl` in
+the layout of crbn-mg-surf's `run_search.py`, so `assemble.py` can read them.
+It builds each query model with `hmmbuild --singlemx`, runs one `zafdb msv`
+pass for all queries, then for each label and database runs `zafdb extract`
+and jackhmmer (AF3 flags, `-Z` from `meta.json`, all CPUs split over
+`--jobs` runs). `--compare ROOT` checks every output against
+`ROOT/<label>/<db>/` from a full search. jackhmmer's output does not depend
+on `--cpu`; it scaled from 67 s on 2 threads to 18 s on 8 for 380 k
+candidates.
 
 The hash table of `build` holds up to `0.75 * 2^N` distinct sequences for
 `--capacity-log2 N` (default 31, enough for the four AF3 protein databases;
@@ -84,4 +89,5 @@ zafdb dump /path/to/zafdb small_bfd \
 | `build`, four databases (327 GB FASTA) | 612 s; 922 M unique sequences, 214.8 G residues (262.3 G summed per database) |
 | `msv`, small BFD, one 150-residue query | 14.8 s (HMMER's full search: 115 s on 2 threads) |
 | `msv`, all four databases, three queries | 622 s, 183 Gcells/s, cold from SSD |
-| MSV kernel, one thread | 23 Gcells/s with six targets interleaved per thread (4.3 Gcells/s one at a time) |
+| MSV kernel, one thread | 23 Gcells/s with six targets interleaved per thread (4.3 Gcells/s one at a time); 16, 32 and 64 lanes perform the same |
+| `af3_search.py`, three queries, four databases, `--max-p 0.005` | 1181 s end to end (MSV 633 s); the reference jackhmmer runs total 8208 s of 2-thread jobs, about 2050 s with four in parallel |

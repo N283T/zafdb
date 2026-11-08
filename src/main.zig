@@ -36,7 +36,7 @@ const usage =
     \\  Score every unique sequence against each query profile (HMMER3 text
     \\  format, e.g. from `hmmbuild --singlemx`) with an 8-bit MSV filter.
     \\  Writes OUTDIR/<query>.pass (sorted u32 ids with P <= P) and msv.json.
-    \\  --max-p P     P-value cutoff (default 0.005, 10x looser than AF3's F1)
+    \\  --max-p P     P-value cutoff (default 0.001, 2x looser than AF3's F1)
     \\  --threads N   Worker threads (default: all CPUs)
     \\  --dbs MASK    Only score sequences in these databases (bit mask)
     \\  --input-io M  read (default): large positional reads per chunk;
