@@ -47,7 +47,8 @@ const GpuRunner = struct {
         self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.res_file, sh.off, sh.mask, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_seqs, &w.interface) catch |e| {
             self.err = e;
             w.interface.flush() catch {};
-            // Let the CPU workers finish the remaining ids.
+            // A chunk the GPU claimed is lost, so the scan cannot complete.
+            sh.failed.store(true, .release);
             return;
         };
         w.interface.flush() catch {};
@@ -70,6 +71,8 @@ const Shared = struct {
     opts: *const Options,
     next: std.atomic.Value(usize) = .init(0),
     done_seqs: std.atomic.Value(usize) = .init(0),
+    /// Set when a worker or the GPU runner fails; the main thread stops waiting.
+    failed: std.atomic.Value(bool) = .init(false),
 };
 
 const Worker = struct {
@@ -168,6 +171,7 @@ const Worker = struct {
     fn run(self: *Worker) void {
         self.loop() catch |e| {
             self.err = e;
+            self.shared.failed.store(true, .release);
         };
     }
 
@@ -281,7 +285,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
 
     // Progress until all chunks are claimed and finished.
     var last_report: usize = 0;
-    while (shared.done_seqs.load(.monotonic) < n) {
+    while (shared.done_seqs.load(.monotonic) < n and !shared.failed.load(.acquire)) {
         try io.sleep(.fromMilliseconds(100), .awake);
         const done = shared.done_seqs.load(.monotonic);
         if (done - last_report >= n / 20 or done == n) {
@@ -297,7 +301,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     for (workers) |w| if (w.err) |e| return e;
     if (gpu.err) |e| return e;
     if (opts.gpu) {
-        try log.print("msv: GPU took {d} chunks ({d} sequences), first read {d:.1} s, waited for reads {d:.1} s, kernel {d:.1} s\n", .{ gpu.result.chunks, gpu.result.scored, gpu.result.read_seconds, gpu.result.read_wait_seconds, gpu.result.gpu_seconds });
+        try log.print("msv: GPU took {d} chunks ({d} sequences), first read {d:.1} s, waited for reads {d:.1} s, kernel {d:.1} s, {d} retries\n", .{ gpu.result.chunks, gpu.result.scored, gpu.result.read_seconds, gpu.result.read_wait_seconds, gpu.result.gpu_seconds, gpu.result.retries });
     }
 
     var out = cwd.openDir(io, opts.out_dir, .{}) catch |e| switch (e) {

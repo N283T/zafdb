@@ -105,6 +105,8 @@ pub const Result = struct {
     /// Time the GPU thread waited for the prefetching reader.
     read_wait_seconds: f64 = 0,
     chunks: u64 = 0,
+    /// Chunk runs repeated after a GPU command failure.
+    retries: u64 = 0,
 };
 
 pub fn scan(
@@ -207,6 +209,8 @@ pub fn scan(
 
 const chunk_ids: usize = 1 << 20;
 const max_dispatches = 4096;
+/// Attempts per chunk and query before a GPU failure is fatal.
+const max_attempts = 5;
 /// DP cells per dispatch; keeps each command buffer to a few milliseconds.
 const cells_per_dispatch: u64 = 1_000_000_000;
 
@@ -371,10 +375,24 @@ const State = struct {
                 nd += 1;
                 first = last;
             }
-            @memset(self.counter.contents()[0 .. nd * 4], 0);
-            @memset(self.counter_long.contents()[0 .. nd * 4], 0);
             const g0 = Io.Clock.awake.now(io);
-            try metal.runAll(self.dev, dispatches[0..nd], self.log);
+            // The window server's watchdog occasionally aborts a command
+            // buffer ("Impacting Interactivity") even when it is short.
+            // Every dispatch only overwrites its targets' scores, so the
+            // whole chunk is simply run again.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                @memset(self.counter.contents()[0 .. nd * 4], 0);
+                @memset(self.counter_long.contents()[0 .. nd * 4], 0);
+                metal.runAll(self.dev, dispatches[0..nd], self.log) catch |e| {
+                    if (attempt + 1 < max_attempts) {
+                        self.result.retries += 1;
+                        continue;
+                    }
+                    return e;
+                };
+                break;
+            }
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
             const xs: [*]const u16 = @ptrCast(@alignCast(self.out.contents()));
             const xs_long: [*]const u16 = @ptrCast(@alignCast(self.out_long.contents()));
