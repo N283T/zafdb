@@ -33,7 +33,8 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
 - `zafdb build` — merge protein FASTA databases into one store of unique
   sequences with headers and database membership ([docs/format.md](docs/format.md)).
 - `zafdb msv` — multithreaded, multi-query MSV scan; writes the ids of
-  passing sequences per query.
+  passing sequences per query. `--gpu` scans on the Metal GPU
+  (`--gpu-cpu-threads N` adds CPU workers, default CPUs - 1; 0 is fastest).
 - `zafdb extract` — write a database's records whose sequence passed, as FASTA.
 - `zafdb dump` — reconstruct one database as FASTA, used to verify a build.
 - `zafdb --passive-io COMMAND` — on macOS, make disk I/O passive
@@ -67,13 +68,25 @@ It builds each query model with `hmmbuild --singlemx`, runs one `zafdb msv`
 pass for all queries, then for each label and database runs `zafdb extract`
 and jackhmmer (AF3 flags, `-Z` from `meta.json`, all CPUs split over
 `--jobs` runs). `--compare ROOT` checks every output against
-`ROOT/<label>/<db>/` from a full search. jackhmmer's output does not depend
+`ROOT/<label>/<db>/` from a full search. With `--gpu` it runs one GPU pass
+per query, longest first, and starts each query's jackhmmer runs on the CPU
+while the GPU scans the next query. jackhmmer's output does not depend
 on `--cpu`; it scaled from 67 s on 2 threads to 18 s on 8 for 380 k
 candidates.
 
 The hash table of `build` holds up to `0.75 * 2^N` distinct sequences for
 `--capacity-log2 N` (default 31, enough for the four AF3 protein databases;
 peak RSS was 34.6 GB).
+
+### GPU kernel
+
+One SIMD-group scores one target (32 lanes over the model), or for models of
+up to 192 / 384 positions groups of 4 / 8 lanes score separate targets;
+targets over 512 residues always use whole SIMD-groups so they do not hold
+up a dispatch. DP values are the same saturating byte arithmetic as the CPU
+kernel, and per-length thresholds come from the CPU, so pass sets are
+identical. Work is split into command buffers of about 10^9 cells; a buffer
+the window server's watchdog aborts ("Impacting Interactivity") is run again.
 
 ### Verifying a build
 
@@ -91,3 +104,5 @@ zafdb dump /path/to/zafdb small_bfd \
 | `msv`, all four databases, three queries | 622 s, 183 Gcells/s, cold from SSD |
 | MSV kernel, one thread | 23 Gcells/s with six targets interleaved per thread (4.3 Gcells/s one at a time); 16, 32 and 64 lanes perform the same |
 | `af3_search.py`, three queries, four databases, `--max-p 0.005` | 1181 s end to end (MSV 633 s); the reference jackhmmer runs total 8208 s of 2-thread jobs, about 2050 s with four in parallel |
+| `msv --gpu`, all four databases, one query each | 160 s (337 residues), 114 s (150), 88 s (42) |
+| `af3_search.py --gpu`, same three queries, `--max-p 0.001` | 599 s end to end, all 12 outputs byte-identical (CPU mode: 1181 s; reference: about 2050 s) |
