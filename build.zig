@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     b.step("run", "Run zafdb").dependOn(&run_cmd.step);
 
     const tests = b.addTest(.{ .root_module = exe_mod });

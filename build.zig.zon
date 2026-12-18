@@ -2,7 +2,7 @@
     .name = .zafpipeline,
     .version = "0.1.0",
     .fingerprint = 0x7e882a4bb5c6757c,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

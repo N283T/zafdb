@@ -44,7 +44,7 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
 
 ## Build
 
-Requires Zig 0.16.
+Requires Zig 0.17.1.
 
 ```bash
 zig build -Doptimize=ReleaseFast

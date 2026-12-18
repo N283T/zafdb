@@ -11,7 +11,7 @@ pub const ignored: u8 = 0xFE;
 pub const invalid: u8 = 0xFF;
 
 pub const map: [256]u8 = blk: {
-    var m = [_]u8{invalid} ** 256;
+    var m: [256]u8 = @splat(invalid);
     for (symbols, 0..) |c, i| {
         m[c] = i;
         if (std.ascii.isUpper(c)) m[std.ascii.toLower(c)] = i;
