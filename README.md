@@ -32,9 +32,12 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
 
 - `zafdb build` — merge protein FASTA databases into one store of unique
   sequences with headers and database membership ([docs/format.md](docs/format.md)).
+- `zafdb info` — summarize a store's `meta.json` (`--json` prints raw JSON).
 - `zafdb msv` — multithreaded, multi-query MSV scan; writes the ids of
-  passing sequences per query. `--gpu` scans on the Metal GPU
-  (`--gpu-cpu-threads N` adds CPU workers, default CPUs - 1; 0 is fastest).
+  passing sequences per query. `--dbs` accepts comma-separated database names
+  (e.g. `uniprot,uniref90`) or an integer bitmask. `--gpu` scans on the Metal
+  GPU (`--gpu-cpu-threads N` adds CPU workers, default `CPUs - 1`; `0` for GPU
+  only).
 - `zafdb extract` — write a database's records whose sequence passed, as FASTA.
 - `zafdb dump` — reconstruct one database as FASTA, used to verify a build.
 - `zafdb --passive-io COMMAND` — on macOS, make disk I/O passive
@@ -54,24 +57,31 @@ zig build test
 ## Usage
 
 ```bash
-zafdb build --out /path/to/zafdb \
-  uniprot=uniprot_all_2021_04.fa uniref90=uniref90_2022_05.fa \
-  small_bfd=bfd-first_non_consensus_sequences.fasta mgnify=mgy_clusters_2022_05.fa
+zafdb build --out "$HOME/pdb/af3/v3.0/zafdb" \
+  "uniprot=$HOME/pdb/af3/v3.0/uniprot_all_2021_04.fa" \
+  "uniref90=$HOME/pdb/af3/v3.0/uniref90_2022_05.fa" \
+  "small_bfd=$HOME/pdb/af3/v3.0/bfd-first_non_consensus_sequences.fasta" \
+  "mgnify=$HOME/pdb/af3/v3.0/mgy_clusters_2022_05.fa"
 
-python3 -I tools/af3_search.py --zafdb /path/to/zafdb --out run1 \
-  --query crbn_43_427=crbn.fasta --query zmym2_421_462=zmym2.fasta
+python3 -I tools/af3_search.py --zafdb "$HOME/pdb/af3/v3.0/zafdb" --out run1 \
+  --query prot1=prot1.fasta --fasta more_queries.fasta \
+  --pdb-seqres "$HOME/pdb/af3/v3.0/pdb_seqres_2022_09_28.fasta" --gpu
 ```
 
-`tools/af3_search.py` writes `run1/<label>/<db>/hits.sto` and `hits.tbl` in
-the layout of crbn-mg-surf's `run_search.py`, so `assemble.py` can read them.
+`tools/af3_search.py` writes per-database `run1/<label>/<db>/hits.sto` and
+`hits.tbl`, assembles AF3-style `run1/<label>/unpaired.a3m` and `paired.a3m`
+(disable with `--no-a3m`), and when `--pdb-seqres` is given runs AF3's
+`hmmbuild` + `hmmsearch` template search from the `uniref90` MSA into
+`run1/<label>/pdb_seqres/`. Queries can be passed with `--query LABEL=FASTA`,
+`--query FASTA`, or multi-FASTA `--fasta FILE`.
 It builds each query model with `hmmbuild --singlemx`, runs one `zafdb msv`
 pass for all queries, then for each label and database runs `zafdb extract`
 and jackhmmer (AF3 flags, `-Z` from `meta.json`, all CPUs split over
-`--jobs` runs). `--compare ROOT` checks every output against
-`ROOT/<label>/<db>/` from a full search. With `--gpu` it runs one GPU pass
-per query, longest first, and starts each query's jackhmmer runs on the CPU
-while the GPU scans the next query. jackhmmer's output does not depend
-on `--cpu`; it scaled from 67 s on 2 threads to 18 s on 8 for 380 k
+`--jobs` runs; pass `--dom-z` to also set `--domZ`). `--compare ROOT` checks
+every output against `ROOT/<label>/<db>/` from a full search. With `--gpu` it
+runs one GPU pass per query, longest first, and starts each query's jackhmmer
+runs on the CPU while the GPU scans the next query. jackhmmer's output does not
+depend on `--cpu`; it scaled from 67 s on 2 threads to 18 s on 8 for 380 k
 candidates.
 
 The hash table of `build` holds up to `0.75 * 2^N` distinct sequences for
@@ -85,7 +95,7 @@ up to 192 / 384 positions groups of 4 / 8 lanes score separate targets;
 targets over 512 residues always use whole SIMD-groups so they do not hold
 up a dispatch. DP values are the same saturating byte arithmetic as the CPU
 kernel, and per-length thresholds come from the CPU, so pass sets are
-identical. Work is split into command buffers of about 10^9 cells; a buffer
+identical. Work is split into command buffers of about 4×10^9 cells; a buffer
 the window server's watchdog aborts ("Impacting Interactivity") is run again.
 
 ### Verifying a build
@@ -106,3 +116,16 @@ zafdb dump /path/to/zafdb small_bfd \
 | `af3_search.py`, three queries, four databases, `--max-p 0.005` | 1181 s end to end (MSV 633 s); the reference jackhmmer runs total 8208 s of 2-thread jobs, about 2050 s with four in parallel |
 | `msv --gpu`, all four databases, one query each | 160 s (337 residues), 114 s (150), 88 s (42) |
 | `af3_search.py --gpu`, same three queries, `--max-p 0.001` | 599 s end to end, all 12 outputs byte-identical (CPU mode: 1181 s; reference: about 2050 s) |
+
+## Measurements (Apple M5 Ultra, 30 CPU cores, 64 GPU cores, 96 GB)
+
+Full AF3 v3.0 store (`922,207,758` unique sequences, `214.76 G` residues; `262.31 G` summed separately, `-18.1%`). Queries: `1apo_A` (42), `1ash_A` (150), `1b4k_A` (337), `--max-p 0.001`. All `.pass` files matched byte-for-byte across CPU, GPU, and hybrid runs; `small_bfd` roundtrip verified all `65,984,053` records.
+
+| Step | Result |
+|---|---|
+| `build`, four databases (327 GB FASTA) | 1004 s (16m44s) |
+| `msv`, `small_bfd`, one 150-residue query (CPU, 30 cores) | 9.1 s (275.1 Gcells/s) |
+| `msv`, `small_bfd`, three queries, one pass (GPU, `cells=4e9`) | 18.2 s (487.2 Gcells/s; 25.9 s before empty-chunk skip & `cells=4e9`) |
+| `msv`, all four databases, three queries, one pass (CPU, 30 cores) | 132.8 s (855.4 Gcells/s; 28.77 Gcells/s per core) |
+| `msv --gpu --gpu-cpu-threads 0`, all four databases, three queries (`cells=1e9` / `4e9`) | 193.6 s (586.8 Gcells/s) / **134.4 s (845.2 Gcells/s)**, 0 retries |
+| `msv --gpu` (default: 29 CPU + GPU), all four databases, three queries (`cells=1e9` / `4e9`) | 79.6 s (1428.0 Gcells/s) / **68.6 s (1656.0 Gcells/s)**, 0 retries, GPU took 443/880 chunks |

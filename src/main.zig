@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const build_db = @import("build_db.zig");
 const dump = @import("dump.zig");
+const meta = @import("meta.zig");
 const scan = @import("scan.zig");
 
 const usage =
@@ -13,8 +14,9 @@ const usage =
     \\usage:
     \\  zafdb [--passive-io] COMMAND ...
     \\  zafdb build --out DIR [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
+    \\  zafdb info [--json] DIR
     \\  zafdb dump DIR NAME
-    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs MASK] [--input-io read|mmap] [--gpu] QUERY.hmm ...
+    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
     \\  zafdb extract DIR NAME PASSFILE
     \\
     \\--passive-io:
@@ -29,6 +31,9 @@ const usage =
     \\  --capacity-log2 N  Hash table slots = 2^N, holds up to 0.75 * 2^N
     \\                     distinct sequences (default 31, about 24 GB of RAM)
     \\
+    \\info:
+    \\  Show database summary from DIR/meta.json (or raw JSON with --json).
+    \\
     \\dump:
     \\  Write database NAME of DIR to stdout as FASTA, one line per sequence.
     \\
@@ -38,9 +43,10 @@ const usage =
     \\  Writes OUTDIR/<query>.pass (sorted u32 ids with P <= P) and msv.json.
     \\  --max-p P     P-value cutoff (default 0.001, 2x looser than AF3's F1)
     \\  --threads N   Worker threads (default: all CPUs)
-    \\  --dbs MASK    Only score sequences in these databases (bit mask)
-    \\  --gpu         Also score on the GPU (Metal, macOS); GPU and CPU
-    \\                workers share the work
+    \\  --dbs SPEC    Databases to score: comma-separated names (e.g. uniprot,uniref90)
+    \\                or integer bitmask (decimal or 0x...)
+    \\  --gpu         Also score on the GPU (Metal, macOS); GPU and CPU workers
+    \\                share the work
     \\  --gpu-cpu-threads N  CPU workers alongside the GPU (default: CPUs - 1;
     \\                0 for GPU only)
     \\  --input-io M  read (default): large positional reads per chunk;
@@ -81,6 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
     const cmd = argv[0];
     const rest = argv[1..];
     if (std.mem.eql(u8, cmd, "build")) return runBuild(gpa, io, rest, stderr);
+    if (std.mem.eql(u8, cmd, "info")) return runInfo(gpa, io, rest, stderr);
     if (std.mem.eql(u8, cmd, "dump")) {
         if (rest.len != 2) return usageError(stderr, "dump takes DIR and NAME");
         var out_buf: [1 << 20]u8 = undefined;
@@ -112,10 +119,35 @@ pub fn main(init: std.process.Init) !u8 {
     return usageError(stderr, "unknown command");
 }
 
+fn runInfo(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
+    var raw_json = false;
+    var db_dir: ?[]const u8 = null;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            raw_json = true;
+        } else if (db_dir == null) {
+            db_dir = a;
+        } else {
+            return usageError(stderr, "info takes [--json] DIR");
+        }
+    }
+    const dir = db_dir orelse return usageError(stderr, "info takes [--json] DIR");
+    var out_buf: [16384]u8 = undefined;
+    var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
+    meta.printInfo(gpa, io, dir, raw_json, &out_writer.interface) catch |err| {
+        try stderr.print("error: info failed: {t}\n", .{err});
+        try stderr.flush();
+        return 1;
+    };
+    try out_writer.interface.flush();
+    return 0;
+}
+
 fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
     var opts: scan.Options = .{ .db_dir = "", .out_dir = "", .hmm_paths = &.{} };
     var hmms: std.ArrayList([]const u8) = .empty;
     defer hmms.deinit(gpa);
+    var dbs_spec: ?[]const u8 = null;
     var gpu_cpu_set = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -144,10 +176,17 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
         } else if (std.mem.eql(u8, a, "--input-io")) {
             opts.input_io = std.meta.stringToEnum(scan.InputIo, v) orelse return usageError(stderr, "--input-io must be read or mmap");
         } else {
-            opts.db_mask = std.fmt.parseInt(u8, v, 0) catch return usageError(stderr, "bad --dbs");
+            dbs_spec = v;
         }
     }
     if (opts.db_dir.len == 0 or opts.out_dir.len == 0 or hmms.items.len == 0) return usageError(stderr, "msv needs --db, --out and at least one query");
+    if (dbs_spec) |spec| {
+        opts.db_mask = meta.resolveDbMask(gpa, io, opts.db_dir, spec) catch |err| {
+            try stderr.print("error: bad --dbs '{s}': {t}\n", .{ spec, err });
+            try stderr.flush();
+            return 2;
+        };
+    }
     opts.hmm_paths = hmms.items;
     if (opts.gpu and !gpu_cpu_set) {
         const cpus = if (opts.threads > 0) opts.threads else try std.Thread.getCpuCount();
@@ -237,5 +276,7 @@ test {
     _ = @import("seqtable.zig");
     _ = @import("hmm.zig");
     _ = @import("msv.zig");
-    _ = @import("gpu_scan.zig");
+    _ = @import("meta.zig");
+    _ = @import("scan.zig");
+    if (builtin.os.tag == .macos) _ = @import("gpu_scan.zig");
 }
