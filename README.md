@@ -1,4 +1,4 @@
-# zafpipeline
+# zafdb
 
 Zig tools to speed up the AlphaFold 3 protein MSA and template search pipeline
 (protein chains only; RNA databases are out of scope).
@@ -6,7 +6,7 @@ Zig tools to speed up the AlphaFold 3 protein MSA and template search pipeline
 The reference pipeline runs `jackhmmer -N 1` separately against UniRef90,
 UniProt, MGnify and small BFD for every query, re-reading about 330 GB of
 text FASTA each time, and spends most of that time in HMMER's MSV filter.
-zafpipeline merges the databases into one binary store, runs the MSV filter
+zafdb merges the databases into one binary store, runs the MSV filter
 itself over all databases and queries in one pass, and hands only the
 candidates to jackhmmer with `-Z` set to the original database size.
 
