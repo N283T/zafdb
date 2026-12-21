@@ -1,23 +1,24 @@
 # zafdb on-disk format (versions 0 and 1)
 
-A zafdb directory holds several protein FASTA databases merged into one store
-of unique sequences. `meta.json` records the format version, layout options,
-source files and counts needed to interpret the binary files.
+A zafdb directory holds several FASTA databases (protein or RNA, recorded by
+`alphabet` in `meta.json`) merged into one store of unique sequences.
+`meta.json` records the format version, layout options, source files and counts
+needed to interpret the binary files.
 
 `zafdb msv`, `zafdb extract`, `zafdb dump`, and `zafdb info` read both v0 and
 v1 transparently.
 
 ## Why one merged store
 
-AF3 runs `jackhmmer -N 1` (a single, non-iterative search) against each
-database. With one iteration a target's score depends only on its own
-sequence, and the filter thresholds (`--F1/--F2/--F3`) are P-values, so they
-do not depend on database size either. Only E-values depend on the database,
-through the number of target sequences `Z`. A single scan over the unique
-sequences can therefore produce the per-database results, provided the
-per-database record counts and the record-to-sequence mapping are kept.
-`db.<name>.ids` keeps every original record in source file order, including
-duplicates within one database.
+AF3 runs `jackhmmer -N 1` (protein) or `nhmmer --rna` (RNA) against each
+database. For a single non-iterative search, a target's score depends only on
+its own sequence, and the filter thresholds (`--F1/--F2/--F3`) are P-values
+independent of database size. Only E-values depend on the database, through
+`Z` (original record count for `jackhmmer`, single-strand megabases
+`residues / 1e6` for `nhmmer`). A single scan over the unique sequences can
+therefore produce the per-database results, provided the per-database counts
+and the record-to-sequence mapping are kept. `db.<name>.ids` keeps every
+original record in source file order, including duplicates within one database.
 
 ## Version 0 (uncompressed, build output)
 
@@ -66,10 +67,11 @@ comp_len: u64, raw_len: u64, exc_off: u64, exc_len: u64 }`):
   amino-acid bytes; ~93 GiB / 99.9 GB on AF3 v3.0). Decompressed via `libzstd`
   when available (`$ZAFDB_LIBZSTD` or standard paths), with a pure-Zig
   `std.compress.zstd` fallback.
-- **`base20`** (`seq.res.b20` + `seq.exc`): Pure-Zig fixed packing of 3
-  canonical residues (`0..19`) into 13 bits (`20^3 = 8000 < 2^13`, 4.333 b/r),
-  with non-canonical codes (`>= 20`, ~0.11%) stored as `(uvarint delta_pos,
-  u8 code)` in `seq.exc` (~108.5 GiB / 116.8 GB on AF3 v3.0).
+- **`base20`** (`seq.res.b20` + `seq.exc`, protein stores only): Pure-Zig fixed
+  packing of 3 canonical residues (`0..19`) into 13 bits (`20^3 = 8000 < 2^13`,
+  4.333 b/r), with non-canonical codes (`>= 20`, ~0.11%) stored as
+  `(uvarint delta_pos, u8 code)` in `seq.exc` (~108.5 GiB / 116.8 GB on AF3
+  v3.0).
 
 ### Header codec (`hdr_codec` per database in `meta.json`)
 
@@ -87,9 +89,15 @@ block-compressed `db.<name>.hdr.zst` (~9.6 GB) and `db.<name>.hdr.idx`
 
 ## Residue codes
 
-Codes follow the Easel amino alphabet `ACDEFGHIKLMNPQRSTVWY-BJZOUX*~`
-(0–28). Letters are case-insensitive; `.` and `_` map to the gap code 20.
-Digits, spaces and tabs inside sequence lines are ignored, as in Easel's
+- **Amino (`--alphabet amino`, default)**: Easel amino alphabet
+  `ACDEFGHIKLMNPQRSTVWY-BJZOUX*~` (0–28). Letters are case-insensitive; `.`
+  and `_` map to the gap code 20.
+- **RNA (`--alphabet rna`)**: Easel `eslRNA` alphabet
+  `ACGU-RYMKSWHBVDN*~` (0–17). Letters are case-insensitive; `T`/`t` map to
+  `U` (3), `X`/`x` map to `N` (15), `I`/`i` map to `A` (0), and `.`/`_` map to
+  the gap code 4.
+
+Digits, spaces, tabs and CR inside sequence lines are ignored, as in Easel's
 FASTA reader. Any other byte, and a carriage return in a header, is an error.
 
 ## Identity of sequences

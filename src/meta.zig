@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 
+const alphabet = @import("alphabet.zig");
 const store_mod = @import("store.zig");
 
 pub const DbEntry = store_mod.DbEntry;
@@ -64,6 +65,7 @@ pub fn printInfo(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, raw_json: b
         0.0;
     try out.print(
         "zafdb v{d}: {s}\n" ++
+            "alphabet:         {t}\n" ++
             "layout:           seq_order={t}  seq_codec={t}\n" ++
             "unique sequences: {d}\n" ++
             "unique residues:  {d} ({d:.2} G; separate sum {d:.2} G, -{d:.1}%)\n" ++
@@ -71,6 +73,7 @@ pub fn printInfo(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, raw_json: b
         .{
             m.version,
             db_dir,
+            alphabet.Kind.fromSymbols(m.alphabet) catch .amino,
             m.seq_order,
             m.seq_codec,
             m.unique_sequences,

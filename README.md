@@ -1,26 +1,34 @@
 # zafdb
 
-Zig tools to speed up the AlphaFold 3 protein MSA and template search pipeline
-(protein chains only; RNA databases are out of scope).
+Zig tools to speed up the AlphaFold 3 protein and RNA MSA (and protein
+template) search pipeline.
 
 The reference pipeline runs `jackhmmer -N 1` separately against UniRef90,
-UniProt, MGnify and small BFD for every query, re-reading about 330 GB of
-text FASTA each time, and spends most of that time in HMMER's MSV filter.
-zafdb merges the databases into one binary store, runs the MSV filter
-itself over all databases and queries in one pass, and hands only the
-candidates to jackhmmer with `-Z` set to the original database size.
+UniProt, MGnify and small BFD (and `nhmmer --rna` against Rfam, RNAcentral and
+NT-RNA) for every query, re-reading hundreds of gigabytes of text FASTA each
+time, and spends most of that time in HMMER's MSV/SSV filter. zafdb merges the
+databases into one compressed binary store per alphabet, runs the MSV/SSV
+filter itself over all databases and queries in one pass (on CPU, Metal GPU,
+or both), and hands only the candidates to `jackhmmer`/`nhmmer` with `-Z` set
+to the original database size.
 
 ## How it stays identical to the full search
 
-- With `-N 1` a target's score depends only on its own sequence; the filter
-  thresholds `--F1/--F2/--F3` are P-values and do not depend on the database
-  size. Only E-values do, through `Z`, which `-Z` restores.
-- `zafdb msv` reproduces HMMER 3.4's 8-bit MSV filter (third-bit byte scores,
-  base 190, saturating arithmetic) on the model `hmmbuild --singlemx` builds,
-  which is the same model jackhmmer uses in its first iteration. On PDB
-  seqres its pass set matched jackhmmer's exactly for three queries.
-- The default cutoff (`--max-p 0.001`) is twice as loose as AF3's
-  `--F1 0.0005`, so jackhmmer re-applies the real filter to a superset.
+- **Protein**: With `-N 1` a target's score depends only on its own sequence;
+  the filter thresholds `--F1/--F2/--F3` are P-values and do not depend on the
+  database size. Only E-values do, through `Z`, which `-Z <records>` restores.
+  `zafdb msv` reproduces HMMER 3.4's 8-bit MSV filter (third-bit byte scores,
+  base 190, saturating arithmetic) on the model `hmmbuild --singlemx` builds.
+  The default cutoff (`--max-p 0.001`) is twice as loose as AF3's
+  `--F1 0.0005`.
+- **RNA**: `zafdb msv` reproduces HMMER 3.4's `p7_SSVFilter_longtarget`
+  (fixed `MAXL` threshold, constant `xb`, early exit) on both strands
+  (`--strand both|watson|crick`, default `both`), splitting long contigs into
+  64 KiB overlapping windows on Metal GPU. The default cutoff (`--max-p 0.04`)
+  is twice as loose as `nhmmer`'s default `--F1 0.02`. `tools/af3_search.py`
+  passes `-Z <residues / 1e6>` (single-strand megabases; `nhmmer` doubles it
+  internally when searching both strands) and `--F3 0.02` for queries shorter
+  than 50 nt (`0.00001` otherwise).
 - Candidates are written in source order with their original headers.
 
 For three queries (42, 150 and 337 residues) against all four databases,
@@ -30,19 +38,23 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
 
 ## Commands
 
-- `zafdb build` — merge protein FASTA databases into one v0 store of unique
-  sequences with headers and database membership ([docs/format.md](docs/format.md)).
+- `zafdb build` — merge protein (`--alphabet amino`, default) or RNA
+  (`--alphabet rna`) FASTA databases into one v0 store of unique sequences with
+  headers and database membership ([docs/format.md](docs/format.md)).
 - `zafdb compact` — convert a v0 store into a searchable compressed v1 store
-  (`(mask, length, middle)` sorted, zstd-1 or base20 sequences, block-compressed
-  headers with automatic MGnify `mgyp` codec; 275 GiB → 106 GiB on AF3 v3.0).
+  (`(mask, length, middle)` sorted, zstd-1 or protein-only base20 sequences,
+  block-compressed headers with automatic MGnify `mgyp` codec; 275 GiB → 106 GiB
+  protein, 87 GiB → 24 GiB RNA on AF3 v3.0).
 - `zafdb info` — summarize a store's `meta.json` (`--json` prints raw JSON).
-- `zafdb msv` — multithreaded, multi-query MSV scan; writes the ids of
-  passing sequences per query. `--dbs` accepts comma-separated database names
-  (e.g. `uniprot,uniref90`) or an integer bitmask. `--gpu` scans on the Metal
-  GPU (`--gpu-cpu-threads N` adds CPU workers, default `CPUs - 1`; `0` for GPU
-  only).
+- `zafdb msv` — multithreaded, multi-query MSV (protein) or dual-strand SSV
+  (RNA, `--strand both|watson|crick`) scan; writes the ids of passing sequences
+  per query. `--dbs` accepts comma-separated database names (e.g.
+  `uniprot,uniref90` or `rfam,rnacentral`) or an integer bitmask. `--gpu` scans
+  on the Metal GPU (`--gpu-cpu-threads N` adds CPU workers, default `CPUs - 1`;
+  `0` for GPU only).
 - `zafdb extract` — write a database's records whose sequence passed, as FASTA.
-- `zafdb dump` — reconstruct one database as FASTA, used to verify a build.
+- `zafdb dump` — reconstruct one database as FASTA (batched parallel chunk
+  prefetch on v1 stores), used to verify a build.
 - `zafdb --passive-io COMMAND` — on macOS, make disk I/O passive
   (`IOPOL_PASSIVE`) so the process does not throttle an on-access file
   scanner such as Microsoft Defender, which file opens wait for (see the
@@ -144,4 +156,18 @@ All four databases' extracted candidate FASTAs (`1,529,787` records for `1ash_A`
 | `v1` (`mask_len/zstd-1`) | `99.1 GiB` (`3.963 b/r`) | `113 GiB` (`121.5 GB`) | `-58.9%` | **`7.7 s` (`1150 Gcells/s`)** | **`101.1 s` (`1124 Gcells/s`)** | **`63.5 s` (`1788 Gcells/s`)** |
 | `v1` (`mask_len+mid/zstd-1`, default) | **`93.1 GiB` (`3.722 b/r`)** | **`106 GiB` (`113.8 GB`)** | **`-61.5%`** | — | `102.7 s` (`1106 Gcells/s`) | `65.4 s` (`1737 Gcells/s`) |
 
-Header + offset compression in v1 (`hdr_level=9`, `hdr_block_recs=16384`): `68.06 GB` → `9.58 GB` (`-85.9%`: `uniprot` `4.25 GB` / 15.2%, `uniref90` `3.41 GB` / 18.7%, `small_bfd` `0.44 GB` / 35.6%, `mgnify` `mgyp` `1.48 GB` / 12.2%). Sequence metadata (`seq.off` + `seq.mask`): `8.30 GB` → `753 KB`. Extract times on v1 (`1ash_A`): `uniprot` 5.0 s, `uniref90` 3.3 s, `small_bfd` 1.8 s, `mgnify` 11.2 s (faster than v0's 14.0 s).
+Header + offset compression in v1 (`hdr_level=9`, `hdr_block_recs=16384`): `68.06 GB` → `9.58 GB` (`-85.9%`: `uniprot` `4.25 GB` / 15.2%, `uniref90` `3.41 GB` / 18.7%, `small_bfd` `0.44 GB` / 35.6%, `mgnify` `mgyp` `1.48 GB` / 12.2%). Sequence metadata (`seq.off` + `seq.mask`): `8.30 GB` → `753 KB`. Extract times on v1 (`1ash_A`): `uniprot` 5.0 s, `uniref90` 3.3 s, `small_bfd` 1.8 s, `mgnify` 11.2 s (faster than v0's 14.0 s). Full `small_bfd` `v1` dump roundtrip verified all `65,984,053` records (`zafdb dump` 17.5 s user / 10.4 s sys).
+
+### RNA store (AF3 v3.0 `rfam`, `rnacentral`, `nt_rna`, same M5 Ultra)
+
+`49,106,921` unique sequences, `87.91 G` unique residues (`90.16 G` summed separately, `-2.5%`). `max_len`: `rfam` `10,656`, `rnacentral` `985,945`, `nt_rna` `2,480,592`.
+
+| Step | Result |
+|---|---|
+| `build --alphabet rna` (95.1 GB FASTA) | `257 s` (4m17s), `87 GiB` v0 |
+| `compact` (`mask_len+mid/zstd-1`, `hdr L9/16k`) | `66.1 s`; `24 GiB` v1 (`-72.4%`, `seq.res.zst` `25.37 GB` = `2.309 b/nt`, headers `4.74 GB` → `0.59 GB`) |
+| `dump` roundtrip (`--alphabet rna`) | `rfam`: `ok records=871599`; `rnacentral`: `ok records=15630712` (~67 s) |
+| `af3_search.py --compare` on real `rfam` (4 queries: 99 nt, 80 nt RC, 48 nt, 33 nt) | **8/8 `identical=True`** (CPU 6 s, GPU 5 s) |
+| `msv`, full `zafdb-rna`, 3 queries (99, 80, 48 nt), dual-strand, `--max-p 0.04` | CPU (30 cores): `32.5 s` (`614.5 Gcells/s`); GPU-only: `64.7 s` (`308.4 Gcells/s`, 0 retries); Hybrid (GPU+29 CPU): **`21.7 s` (`918.1 Gcells/s`, 0 retries)** — all `.pass` files byte-identical |
+
+Note: the throughput figure above counts single-strand residues × model length; both strands are scanned in dual-strand mode. At `--max-p 0.04` on long `nt_rna` contigs, `p7_SSVFilter_longtarget`'s fixed `MAXL` threshold passes ~32–51% of all unique sequences (matching HMMER's Stage 1 filter).

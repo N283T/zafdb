@@ -19,7 +19,6 @@ const store_mod = @import("store.zig");
 const zstd = @import("zstd.zig");
 const Mapped = @import("mapped.zig").Mapped;
 
-const n_codes = 29;
 const simd_width = 32;
 
 /// Lanes per target. Fewer lanes with more cells each was faster on small
@@ -44,8 +43,12 @@ test "group width grows with the model" {
 /// target for short models. CELLS (and W) are defined per query.
 const kernel_full = @embedFile("msv.metal");
 const kernel_grouped = @embedFile("msv_grouped.metal");
+const ssv_kernel_full = @embedFile("ssv.metal");
+const ssv_kernel_grouped = @embedFile("ssv_grouped.metal");
 
 const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
+const SsvParams = extern struct { first: u32, n: u32, stride: u32, bias: u32, xb: u32, thresh: u32 };
+const SsvWork = extern struct { start: u32, end: u32, target_idx: u32, rev: u32 };
 
 /// Targets longer than this go to the whole-SIMD-group kernel, whose rows
 /// are shortest: a dispatch lasts as long as its longest target, and with
@@ -63,13 +66,20 @@ const Kernel = struct {
     width: usize,
 
     fn init(gpa: std.mem.Allocator, dev: *const metal.Device, p: *const msv.Profile, w: usize, log: *Io.Writer) !Kernel {
+        const n_codes = p.n_codes;
+        const is_rna = p.alphabet_kind == .rna;
         const cells = (p.m + w - 1) / w;
         // Measured on small BFD: threadgroup costs and 16-bit DP values were
         // each about 8% faster than device costs and 32-bit values.
         const tg_costs: u8 = if (n_codes * cells * w <= 28 * 1024) 1 else 0;
-        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, if (w == simd_width) kernel_full else kernel_grouped }, 0);
+        const tpl = if (is_rna)
+            (if (w == simd_width) ssv_kernel_full else ssv_kernel_grouped)
+        else
+            (if (w == simd_width) kernel_full else kernel_grouped);
+        const entry = if (is_rna) "ssv" else "msv";
+        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, tpl }, 0);
         defer gpa.free(src);
-        var pipeline = try dev.pipeline(src, "msv", log);
+        var pipeline = try dev.pipeline(src, entry, log);
         errdefer pipeline.deinit();
         const stride = cells * w;
         var costs = try dev.buffer(n_codes * stride);
@@ -118,6 +128,7 @@ pub fn scan(
     store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
+    strand: msv.Strand,
     pass: []std.ArrayList(u32),
     /// Shared with CPU workers: for v0 raw stores, next unclaimed sequence id
     /// and finished sequence count; for v1 compressed stores, next chunk index
@@ -149,7 +160,8 @@ pub fn scan(
 
     // For v1 stores, max chunk id count can exceed `chunk_ids` if configured large;
     // size Metal buffers accordingly.
-    var max_chunk_ids: usize = chunk_ids;
+    const is_rna = store.alphabet_kind == .rna;
+    var max_chunk_ids: usize = if (is_rna) rna_chunk_ids else chunk_ids;
     if (store.seq_codec != .raw) {
         const n_chunks = store.chunkCount();
         for (0..n_chunks) |ci| max_chunk_ids = @max(max_chunk_ids, store.chunkAt(ci).id_count);
@@ -163,12 +175,13 @@ pub fn scan(
         .store = store,
         .db_mask = db_mask,
         .max_p = max_p,
+        .strand = strand,
         .pass = pass,
         .log = log,
         .starts = try dev.buffer((max_chunk_ids + 1) * 4),
-        .out = try dev.buffer(max_chunk_ids * 2),
+        .out = try dev.buffer(max_chunk_ids * if (is_rna) @as(usize, 1) else @as(usize, 2)),
         .counter = try dev.buffer(max_dispatches * 4),
-        .out_long = try dev.buffer(max_chunk_ids * 2),
+        .out_long = try dev.buffer(max_chunk_ids * if (is_rna) @as(usize, 1) else @as(usize, 2)),
         .counter_long = try dev.buffer(max_dispatches * 4),
         .sel = try dev.buffer(max_chunk_ids * 4),
     };
@@ -244,6 +257,7 @@ pub fn scan(
 }
 
 const chunk_ids: usize = 1 << 20;
+const rna_chunk_ids: usize = 4096;
 const max_dispatches = 4096;
 /// Attempts per chunk and query before a GPU failure is fatal.
 const max_attempts = 5;
@@ -264,10 +278,11 @@ const Job = struct {
 fn claimNonEmpty(next: *std.atomic.Value(usize), done: *std.atomic.Value(usize), store: *const store_mod.SeqStore, db_mask: u8) ?Job {
     if (store.seq_codec == .raw) {
         const n = store.n_unique;
+        const step = if (store.alphabet_kind == .rna) rna_chunk_ids else chunk_ids;
         while (true) {
-            const start = next.fetchAdd(chunk_ids, .monotonic);
+            const start = next.fetchAdd(step, .monotonic);
             if (start >= n) return null;
-            const end = @min(n, start + chunk_ids);
+            const end = @min(n, start + step);
             if (store.hasSelected(start, end, db_mask)) {
                 const lo = store.seqInfo(start).start;
                 const hi = if (end == n) store.seqInfo(end - 1).end else store.seqInfo(end).start;
@@ -333,6 +348,7 @@ const State = struct {
     store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
+    strand: msv.Strand,
     pass: []std.ArrayList(u32),
     log: *Io.Writer,
     starts: metal.Buffer,
@@ -348,6 +364,12 @@ const State = struct {
     masks_tmp: []u8 = &.{},
     tjb_buf: ?metal.Buffer = null,
     tjb_len: usize = 0,
+    ssv_work_short: ?metal.Buffer = null,
+    ssv_work_short_cap: usize = 0,
+    ssv_work_long: ?metal.Buffer = null,
+    ssv_work_long_cap: usize = 0,
+    ssv_short_tmp: std.ArrayList(SsvWork) = .empty,
+    ssv_long_tmp: std.ArrayList(SsvWork) = .empty,
     result: Result = .{},
 
     fn deinit(self: *State) void {
@@ -358,10 +380,28 @@ const State = struct {
         self.counter_long.deinit();
         self.sel.deinit();
         if (self.tjb_buf) |*t| t.deinit();
+        if (self.ssv_work_short) |*b| b.deinit();
+        if (self.ssv_work_long) |*b| b.deinit();
+        self.ssv_short_tmp.deinit(self.gpa);
+        self.ssv_long_tmp.deinit(self.gpa);
+    }
+
+    fn ensureWorkBuf(self: *State, buf: *?metal.Buffer, cap: *usize, items: []const SsvWork) !void {
+        if (items.len == 0) return;
+        if (items.len > cap.*) {
+            if (buf.*) |*b| b.deinit();
+            buf.* = null;
+            const new_cap = std.mem.alignForward(usize, items.len, 4096);
+            buf.* = try self.dev.buffer(new_cap * @sizeOf(SsvWork));
+            cap.* = new_cap;
+        }
+        const dst = buf.*.?.contents()[0 .. items.len * @sizeOf(SsvWork)];
+        @memcpy(dst, std.mem.sliceAsBytes(items));
     }
 
     /// Score chunk `job`, whose residues are in `buf`, against every query.
     fn process(self: *State, job: Job, buf: []align(std.heap.page_size_min) u8) !void {
+        if (self.store.alphabet_kind == .rna) return self.processRna(job, buf);
         const io = self.io;
         const start = job.start;
         const end = job.end;
@@ -471,6 +511,148 @@ const State = struct {
             }
         }
         for (sel[0..n_sel]) |i| self.result.residues += st[i + 1] - st[i];
+        self.result.scored += n_sel;
+        self.result.chunks += 1;
+    }
+
+    fn processRna(self: *State, job: Job, buf: []align(std.heap.page_size_min) u8) !void {
+        const io = self.io;
+        const start = job.start;
+        const end = job.end;
+        const count = end - start;
+        var res = try self.dev.wrap(buf);
+        defer res.deinit();
+
+        const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
+        const sel: [*]u32 = @ptrCast(@alignCast(self.sel.contents()));
+        _ = self.store.fillRangeOffsets(start, end, st[0 .. count + 1], self.masks_tmp[0..count]);
+
+        var n_sel: usize = 0;
+        for (0..count) |i| {
+            const len = st[i + 1] - st[i];
+            if (len == 0 or self.masks_tmp[i] & self.db_mask == 0) continue;
+            sel[n_sel] = @intCast(i);
+            n_sel += 1;
+        }
+        if (n_sel == 0) {
+            self.result.chunks += 1;
+            return;
+        }
+
+        const do_watson = self.strand == .both or self.strand == .watson;
+        const do_crick = self.strand == .both or self.strand == .crick;
+
+        for (self.queries, self.pass) |*q, *list| {
+            const p = q.profile;
+            const thresh: u32 = p.ssvMinXe(self.max_p);
+            const xb: u32 = p.ssvXb();
+            const seg_len: usize = @max(@as(usize, 65536), 2 * p.m);
+            const overlap: usize = if (p.m > 1) p.m - 1 else 0;
+            const seg_step: usize = seg_len - overlap;
+
+            self.ssv_short_tmp.clearRetainingCapacity();
+            self.ssv_long_tmp.clearRetainingCapacity();
+            for (sel[0..n_sel]) |li| {
+                const a: usize = st[li];
+                const b: usize = st[li + 1];
+                const len = b - a;
+                if (len <= long_target) {
+                    if (do_watson) try self.ssv_short_tmp.append(self.gpa, .{ .start = @intCast(a), .end = @intCast(b), .target_idx = li, .rev = 0 });
+                    if (do_crick) try self.ssv_short_tmp.append(self.gpa, .{ .start = @intCast(a), .end = @intCast(b), .target_idx = li, .rev = 1 });
+                } else {
+                    var off: usize = 0;
+                    while (off < len) {
+                        const seg_end = @min(len, off + seg_len);
+                        const sa: u32 = @intCast(a + off);
+                        const sb: u32 = @intCast(a + seg_end);
+                        if (do_watson) try self.ssv_long_tmp.append(self.gpa, .{ .start = sa, .end = sb, .target_idx = li, .rev = 0 });
+                        if (do_crick) try self.ssv_long_tmp.append(self.gpa, .{ .start = sa, .end = sb, .target_idx = li, .rev = 1 });
+                        if (seg_end == len) break;
+                        off += seg_step;
+                    }
+                }
+            }
+
+            try self.ensureWorkBuf(&self.ssv_work_short, &self.ssv_work_short_cap, self.ssv_short_tmp.items);
+            try self.ensureWorkBuf(&self.ssv_work_long, &self.ssv_work_long_cap, self.ssv_long_tmp.items);
+
+            const budget = @max(1, cells_per_dispatch / p.m);
+            var params_list: [max_dispatches]SsvParams = undefined;
+            var dispatches: [max_dispatches]metal.Dispatch = undefined;
+            var args_list: [max_dispatches][6]metal.Arg = undefined;
+            var nd: usize = 0;
+
+            // Enqueue long segments first, then short targets.
+            const batches = [_]struct { items: []const SsvWork, wbuf: ?*metal.Buffer, obuf: *metal.Buffer, cbuf: *metal.Buffer, k: *const Kernel }{
+                .{ .items = self.ssv_long_tmp.items, .wbuf = if (self.ssv_work_long) |*b| b else null, .obuf = &self.out_long, .cbuf = &self.counter_long, .k = q.forLong() },
+                .{ .items = self.ssv_short_tmp.items, .wbuf = if (self.ssv_work_short) |*b| b else null, .obuf = &self.out, .cbuf = &self.counter, .k = &q.short },
+            };
+            var nd_long: usize = 0;
+            var nd_short: usize = 0;
+            for (batches, 0..) |batch, bi| {
+                const items = batch.items;
+                const wbuf = batch.wbuf orelse continue;
+                var first: usize = 0;
+                while (first < items.len) {
+                    var last = first;
+                    var acc: u64 = 0;
+                    while (last < items.len and (acc < budget or last == first)) : (last += 1) {
+                        acc += items[last].end - items[last].start;
+                    }
+                    if (nd == max_dispatches) return error.ChunkTooLarge;
+                    const c_idx = if (bi == 0) nd_long else nd_short;
+                    params_list[nd] = .{
+                        .first = @intCast(first),
+                        .n = @intCast(last),
+                        .stride = @intCast(batch.k.cells * batch.k.width),
+                        .bias = p.bias,
+                        .xb = xb,
+                        .thresh = thresh,
+                    };
+                    args_list[nd] = .{
+                        .{ .buffer = &res },
+                        .{ .buffer = wbuf },
+                        .{ .buffer = &batch.k.costs },
+                        .{ .buffer = batch.obuf },
+                        .{ .buffer_at = .{ .buf = batch.cbuf, .offset = c_idx * 4 } },
+                        .{ .bytes = std.mem.asBytes(&params_list[nd]) },
+                    };
+                    dispatches[nd] = .{ .pipeline = &batch.k.pipeline, .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
+                    nd += 1;
+                    if (bi == 0) nd_long += 1 else nd_short += 1;
+                    first = last;
+                }
+            }
+
+            const g0 = Io.Clock.awake.now(io);
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                if (nd_short > 0) {
+                    @memset(self.counter.contents()[0 .. nd_short * 4], 0);
+                    @memset(self.out.contents()[0..count], 0);
+                }
+                if (nd_long > 0) {
+                    @memset(self.counter_long.contents()[0 .. nd_long * 4], 0);
+                    @memset(self.out_long.contents()[0..count], 0);
+                }
+                metal.runAll(self.dev, dispatches[0..nd], self.log) catch |e| {
+                    if (attempt + 1 < max_attempts) {
+                        self.result.retries += 1;
+                        continue;
+                    }
+                    return e;
+                };
+                break;
+            }
+            self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
+            const p_short = self.out.contents();
+            const p_long = self.out_long.contents();
+            for (sel[0..n_sel]) |li| {
+                const hit = (nd_short > 0 and p_short[li] != 0) or (nd_long > 0 and p_long[li] != 0);
+                if (hit) try list.append(self.gpa, @intCast(start + li));
+            }
+        }
+        for (sel[0..n_sel]) |li| self.result.residues += st[li + 1] - st[li];
         self.result.scored += n_sel;
         self.result.chunks += 1;
     }

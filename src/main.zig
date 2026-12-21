@@ -3,23 +3,25 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const alphabet = @import("alphabet.zig");
 const build_db = @import("build_db.zig");
 const compact = @import("compact.zig");
 const dump = @import("dump.zig");
 const meta = @import("meta.zig");
+const msv = @import("msv.zig");
 const scan = @import("scan.zig");
 const store_mod = @import("store.zig");
 
 const usage =
-    \\zafdb - merged binary protein databases for AF3 MSA searches
+    \\zafdb - merged binary protein and RNA databases for AF3 MSA searches
     \\
     \\usage:
     \\  zafdb [--passive-io] COMMAND ...
-    \\  zafdb build --out DIR [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
+    \\  zafdb build --out DIR [--alphabet amino|rna] [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
     \\  zafdb compact SRC_V0 DST_V1 [--seq-order mask_len|source] [--within-run mid|none] [--seq-codec zstd|base20] [--seq-level N] [--hdr-level N] [--chunk-bytes N] [--hdr-block-recs N] [--threads N]
     \\  zafdb info [--json] DIR
     \\  zafdb dump DIR NAME
-    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
+    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--strand both|watson|crick] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
     \\  zafdb extract DIR NAME PASSFILE
     \\
     \\--passive-io:
@@ -28,9 +30,10 @@ const usage =
     \\  (Microsoft Defender), which file opens wait for. No effect elsewhere.
     \\
     \\build:
-    \\  Merge up to 8 protein FASTA files into DIR (must not exist). Identical
+    \\  Merge up to 8 FASTA files into DIR (must not exist). Identical
     \\  sequences are stored once; every record keeps its header and its
     \\  link to the shared sequence. See docs/format.md.
+    \\  --alphabet A       amino (default) or rna (Easel eslRNA: T->U, X->N, I->A)
     \\  --capacity-log2 N  Hash table slots = 2^N, holds up to 0.75 * 2^N
     \\                     distinct sequences (default 31, about 24 GB of RAM)
     \\
@@ -46,9 +49,10 @@ const usage =
     \\
     \\msv:
     \\  Score every unique sequence against each query profile (HMMER3 text
-    \\  format, e.g. from `hmmbuild --singlemx`) with an 8-bit MSV filter.
-    \\  Writes OUTDIR/<query>.pass (sorted u32 ids with P <= P) and msv.json.
-    \\  --max-p P     P-value cutoff (default 0.001, 2x looser than AF3's F1)
+    \\  format, e.g. from `hmmbuild --singlemx`) with an 8-bit MSV filter (amino)
+    \\  or SSV filter (RNA). Writes OUTDIR/<query>.pass (sorted u32 ids) and msv.json.
+    \\  --max-p P     P-value cutoff (default: 0.001 for amino, 0.04 for RNA)
+    \\  --strand S    RNA strand to scan: both (default), watson, or crick
     \\  --threads N   Worker threads (default: all CPUs)
     \\  --dbs SPEC    Databases to score: comma-separated names (e.g. uniprot,uniref90)
     \\                or integer bitmask (decimal or 0x...)
@@ -208,6 +212,7 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
     while (i < args.len) : (i += 1) {
         const a = args[i];
         const takes_value = std.mem.eql(u8, a, "--db") or std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--max-p") or
+            std.mem.eql(u8, a, "--strand") or
             std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "--dbs") or std.mem.eql(u8, a, "--input-io") or
             std.mem.eql(u8, a, "--gpu-cpu-threads");
         if (std.mem.eql(u8, a, "--gpu")) {
@@ -223,6 +228,8 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
         const v = args[i];
         if (std.mem.eql(u8, a, "--db")) opts.db_dir = v else if (std.mem.eql(u8, a, "--out")) opts.out_dir = v else if (std.mem.eql(u8, a, "--max-p")) {
             opts.max_p = std.fmt.parseFloat(f64, v) catch return usageError(stderr, "bad --max-p");
+        } else if (std.mem.eql(u8, a, "--strand")) {
+            opts.strand = std.meta.stringToEnum(msv.Strand, v) orelse return usageError(stderr, "--strand must be both, watson, or crick");
         } else if (std.mem.eql(u8, a, "--threads")) {
             opts.threads = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --threads");
         } else if (std.mem.eql(u8, a, "--gpu-cpu-threads")) {
@@ -290,6 +297,7 @@ fn usageError(stderr: *Io.Writer, msg: []const u8) !u8 {
 
 fn runBuild(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
     var out_dir: ?[]const u8 = null;
+    var alphabet_kind: alphabet.Kind = .amino;
     var capacity_log2: u6 = 31;
     var inputs: std.ArrayList(build_db.Input) = .empty;
     defer inputs.deinit(gpa);
@@ -301,6 +309,10 @@ fn runBuild(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *I
             i += 1;
             if (i == args.len) return usageError(stderr, "--out needs a value");
             out_dir = args[i];
+        } else if (std.mem.eql(u8, a, "--alphabet")) {
+            i += 1;
+            if (i == args.len) return usageError(stderr, "--alphabet needs a value");
+            alphabet_kind = std.meta.stringToEnum(alphabet.Kind, args[i]) orelse return usageError(stderr, "--alphabet must be amino or rna");
         } else if (std.mem.eql(u8, a, "--capacity-log2")) {
             i += 1;
             if (i == args.len) return usageError(stderr, "--capacity-log2 needs a value");
@@ -316,6 +328,7 @@ fn runBuild(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *I
     build_db.build(gpa, std.heap.page_allocator, io, .{
         .out_dir = out,
         .inputs = inputs.items,
+        .alphabet_kind = alphabet_kind,
         .capacity_log2 = capacity_log2,
     }, stderr) catch |err| {
         try stderr.print("error: build failed: {t}\n", .{err});

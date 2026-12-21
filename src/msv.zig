@@ -12,12 +12,14 @@
 
 const std = @import("std");
 const alphabet = @import("alphabet.zig");
-const Hmm = @import("hmm.zig").Hmm;
-const K = @import("hmm.zig").K;
+const hmm_mod = @import("hmm.zig");
+const Hmm = hmm_mod.Hmm;
+const K = hmm_mod.K;
+
+pub const Strand = enum { both, watson, crick };
 
 pub const lanes = 16;
 const V = @Vector(lanes, u8);
-const n_codes = alphabet.symbols.len;
 pub const base: u8 = 190;
 const scale: f32 = @floatCast(3.0 / std.math.ln2);
 
@@ -30,15 +32,30 @@ const shift_mask = blk: {
     break :blk m;
 };
 
-/// Easel degeneracy sets (codes 21..26) over canonical residues.
-const degeneracies = [_]struct { code: u8, members: []const u8 }{
+/// Easel amino degeneracy sets (codes 21..26) over canonical residues.
+const amino_degeneracies = [_]struct { code: u8, members: []const u8 }{
     .{ .code = 21, .members = &.{ 2, 11 } }, // B = D|N
     .{ .code = 22, .members = &.{ 7, 9 } }, // J = I|L
     .{ .code = 23, .members = &.{ 3, 13 } }, // Z = E|Q
     .{ .code = 24, .members = &.{8} }, // O = K
     .{ .code = 25, .members = &.{1} }, // U = C
 };
-const x_code = 26;
+const amino_x_code = 26;
+
+/// Easel RNA degeneracy sets (codes 5..15) over canonical residues ACGU (0..3).
+const rna_degeneracies = [_]struct { code: u8, members: []const u8 }{
+    .{ .code = 5, .members = &.{ 0, 2 } }, // R = A|G
+    .{ .code = 6, .members = &.{ 1, 3 } }, // Y = C|U
+    .{ .code = 7, .members = &.{ 0, 1 } }, // M = A|C
+    .{ .code = 8, .members = &.{ 2, 3 } }, // K = G|U
+    .{ .code = 9, .members = &.{ 1, 2 } }, // S = C|G
+    .{ .code = 10, .members = &.{ 0, 3 } }, // W = A|U
+    .{ .code = 11, .members = &.{ 0, 1, 3 } }, // H = A|C|U
+    .{ .code = 12, .members = &.{ 1, 2, 3 } }, // B = C|G|U
+    .{ .code = 13, .members = &.{ 0, 1, 2 } }, // V = A|C|G
+    .{ .code = 14, .members = &.{ 0, 2, 3 } }, // D = A|G|U
+    .{ .code = 15, .members = &.{ 0, 1, 2, 3 } }, // N = A|C|G|U
+};
 
 inline fn loadV(p: [*]const u8) V {
     return @as(*align(1) const V, @ptrCast(p)).*;
@@ -63,9 +80,13 @@ fn biasedByteify(sc: f32, bias: u8) u8 {
 
 pub const Profile = struct {
     name: []const u8,
+    alphabet_kind: alphabet.Kind,
+    n_codes: usize,
     m: usize,
     /// Row length, a multiple of `lanes`.
     mp: usize,
+    /// Model MAXL used by nhmmer's SSV filter (defaults to 2*m when absent).
+    max_length: usize,
     /// `n_codes * mp` biased byte costs; row x holds costs for residue x.
     costs: []u8,
     bias: u8,
@@ -75,6 +96,9 @@ pub const Profile = struct {
     lambda: f32,
 
     pub fn init(gpa: std.mem.Allocator, hmm: *const Hmm) !Profile {
+        const alpha_kind = hmm.alphabet_kind;
+        const k_len = alpha_kind.canonicalCount();
+        const n_codes = alpha_kind.symbols().len;
         const m = hmm.m;
         const mp = std.mem.alignForward(usize, m, lanes);
         // Match scores in nats, as p7_ProfileConfig: log(e / f), degenerate
@@ -85,14 +109,21 @@ pub const Profile = struct {
         for (0..m) |k| {
             const row = msc[k * n_codes ..][0..n_codes];
             @memset(row, -std.math.inf(f32));
-            for (0..K) |x| {
-                row[x] = @log(hmm.mat[k * K + x] / hmm.bg[x]);
+            for (0..k_len) |x| {
+                row[x] = @log(hmm.mat[k * k_len + x] / hmm.bg[x]);
                 max = @max(max, row[x]);
             }
-            for (degeneracies) |d| row[d.code] = expect(row, d.members, &hmm.bg);
-            var all: [K]u8 = undefined;
-            for (&all, 0..) |*a, i| a.* = @intCast(i);
-            row[x_code] = expect(row, &all, &hmm.bg);
+            switch (alpha_kind) {
+                .amino => {
+                    for (amino_degeneracies) |d| row[d.code] = expect(row, d.members, hmm.bg[0..k_len]);
+                    var all: [K]u8 = undefined;
+                    for (&all, 0..) |*a, i| a.* = @intCast(i);
+                    row[amino_x_code] = expect(row, &all, hmm.bg[0..k_len]);
+                },
+                .rna => {
+                    for (rna_degeneracies) |d| row[d.code] = expect(row, d.members, hmm.bg[0..k_len]);
+                },
+            }
         }
         const bias = unbiasedByteify(-max);
         const costs = try gpa.alloc(u8, n_codes * mp);
@@ -101,10 +132,14 @@ pub const Profile = struct {
             for (0..m) |k| costs[x * mp + k] = biasedByteify(msc[k * n_codes + x], bias);
         }
         const mf: f32 = @floatFromInt(m);
+        const max_length = if (hmm.max_length > 0) hmm.max_length else 2 * m;
         return .{
             .name = hmm.name,
+            .alphabet_kind = alpha_kind,
+            .n_codes = n_codes,
             .m = m,
             .mp = mp,
+            .max_length = max_length,
             .costs = costs,
             .bias = bias,
             .tbm = unbiasedByteify(@log(2.0 / (mf * (mf + 1)))),
@@ -118,7 +153,7 @@ pub const Profile = struct {
         gpa.free(self.costs);
     }
 
-    fn expect(row: []const f32, members: []const u8, bg: *const [K]f32) f32 {
+    fn expect(row: []const f32, members: []const u8, bg: []const f32) f32 {
         var num: f32 = 0;
         var den: f32 = 0;
         for (members) |y| {
@@ -168,6 +203,115 @@ pub const Profile = struct {
     pub fn rawFromBytes(xj: u8, tjb: u8) f32 {
         const raw: f32 = @as(f32, @floatFromInt(@as(i32, xj) - tjb)) - @as(f32, @floatFromInt(base));
         return raw / scale - 3.0;
+    }
+
+    /// Raw score in nats from a per-row E-state byte score (SSV filter).
+    pub fn rawFromXe(xe: u8, tec: u8, tjb: u8) f32 {
+        const raw: f32 = @as(f32, @floatFromInt(@as(i32, xe) - @as(i32, tec) - @as(i32, tjb))) - @as(f32, @floatFromInt(base));
+        return raw / scale - 3.0;
+    }
+
+    /// SSV J->B cost configured for fixed `max_length` (matching p7_SSVFilter_longtarget).
+    pub fn ssvTjb(self: *const Profile) u8 {
+        return tjbFor(self.max_length);
+    }
+
+    /// Constant B-state entry byte score used by SSV (no J->B feedback loop).
+    pub fn ssvXb(self: *const Profile) u8 {
+        return base -| (self.ssvTjb() +% self.tbm);
+    }
+
+    /// Smallest E-state byte score `xe` whose SSV P-value (at `max_length`)
+    /// is at most `max_p`, clamped so overflow triggers a pass.
+    pub fn ssvMinXe(self: *const Profile, max_p: f64) u8 {
+        const tjb = self.ssvTjb();
+        var lo: u16 = 0;
+        var hi: u16 = 256;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.pvalue(rawFromXe(@intCast(mid), self.tec, tjb), self.max_length) <= max_p) hi = mid else lo = mid + 1;
+        }
+        return @intCast(@min(lo, 255 - @as(u16, self.bias)));
+    }
+
+    /// DP state for one target strand in HMMER3's long-target SSV filter.
+    pub const SsvSlot = struct {
+        seq: []const u8 = &.{},
+        pos: usize = 0,
+        rev: bool = false,
+        prev: []u8,
+        cur: []u8,
+        xb: u8 = 0,
+        thresh: u8 = 0,
+        hit: bool = false,
+        tag: u32 = 0,
+
+        pub fn initScratch(scratch: []u8, mp: usize) SsvSlot {
+            return .{ .prev = scratch[0..mp], .cur = scratch[mp .. 2 * mp] };
+        }
+
+        pub fn done(self: *const SsvSlot) bool {
+            return self.hit or self.pos == (if (self.rev) 0 else self.seq.len);
+        }
+    };
+
+    pub fn beginSsv(self: *const Profile, slot: *SsvSlot, seq: []const u8, rev: bool, thresh: u8, tag: u32) void {
+        slot.seq = seq;
+        slot.pos = if (rev) seq.len else 0;
+        slot.rev = rev;
+        slot.xb = self.ssvXb();
+        slot.thresh = thresh;
+        slot.hit = false;
+        slot.tag = tag;
+        @memset(slot.prev[0..self.mp], 0);
+    }
+
+    pub inline fn stepSsv(self: *const Profile, slot: *SsvSlot) void {
+        const mp = self.mp;
+        const x: u8 = if (slot.rev) blk: {
+            slot.pos -= 1;
+            break :blk alphabet.rna_complement[slot.seq[slot.pos]];
+        } else blk: {
+            const c = slot.seq[slot.pos];
+            slot.pos += 1;
+            break :blk c;
+        };
+        const cost = self.costs[@as(usize, x) * mp ..][0..mp];
+        const prev = slot.prev;
+        const cur = slot.cur;
+        const xbv: V = @splat(slot.xb);
+        const biasv: V = @splat(self.bias);
+        var xev: V = @splat(0);
+        var carry: V = @splat(0);
+        var k: usize = 0;
+        while (k < mp) : (k += lanes) {
+            const pv = loadV(prev[k..].ptr);
+            const diag = @shuffle(u8, carry, pv, shift_mask);
+            carry = pv;
+            const sv = (@max(diag, xbv) +| biasv) -| loadV(cost[k..].ptr);
+            xev = @max(xev, sv);
+            storeV(cur[k..].ptr, sv);
+        }
+        const xe = @reduce(.Max, xev);
+        if (xe >= slot.thresh) slot.hit = true;
+        slot.prev = cur;
+        slot.cur = prev;
+    }
+
+    pub fn scoreSsv(self: *const Profile, seq: []const u8, strand: Strand, max_p: f64, scratch: []u8) bool {
+        const thresh = self.ssvMinXe(max_p);
+        var slot = SsvSlot.initScratch(scratch, self.mp);
+        if (strand == .both or strand == .watson) {
+            self.beginSsv(&slot, seq, false, thresh, 0);
+            while (!slot.done()) self.stepSsv(&slot);
+            if (slot.hit) return true;
+        }
+        if (strand == .both or strand == .crick) {
+            self.beginSsv(&slot, seq, true, thresh, 0);
+            while (!slot.done()) self.stepSsv(&slot);
+            if (slot.hit) return true;
+        }
+        return false;
     }
 
     /// Smallest final byte J score whose P-value is at most `max_p` for a
@@ -269,7 +413,7 @@ test "minPassingXj agrees with pvalue" {
     for (0..m) |k| for (0..K) |x| {
         mat[k * K + x] = if (x == k % K) 0.62 else 0.02;
     };
-    const hmm: Hmm = .{ .name = @constCast("t"), .m = m, .mat = mat, .bg = @splat(0.05), .msv_mu = -8.0, .msv_lambda = 0.7 };
+    const hmm: Hmm = .{ .name = @constCast("t"), .alphabet_kind = .amino, .k = K, .m = m, .mat = mat, .bg = @splat(0.05), .msv_mu = -8.0, .msv_lambda = 0.7 };
     var p = try Profile.init(gpa, &hmm);
     defer p.deinit(gpa);
     for ([_]usize{ 1, 10, 150, 999, 40000 }) |len| {
@@ -288,13 +432,12 @@ test "identical target scores far better than a random one" {
     const mat = try gpa.alloc(f32, m * K);
     defer gpa.free(mat);
     const query = "MKTAYIAKQRQISFVKSHFSRQLEERLGLI";
-    var bg: [K]f32 = @splat(0.05);
+    const bg: [hmm_mod.max_k]f32 = @splat(0.05);
     for (0..m) |k| {
         for (0..K) |x| mat[k * K + x] = 0.01;
         mat[k * K + alphabet.map[query[k]]] = 0.81;
     }
-    _ = &bg;
-    const hmm: Hmm = .{ .name = @constCast("t"), .m = m, .mat = mat, .bg = bg, .msv_mu = -8.0, .msv_lambda = 0.7 };
+    const hmm: Hmm = .{ .name = @constCast("t"), .alphabet_kind = .amino, .k = K, .m = m, .mat = mat, .bg = bg, .msv_mu = -8.0, .msv_lambda = 0.7 };
     var p = try Profile.init(gpa, &hmm);
     defer p.deinit(gpa);
     const scratch = try gpa.alloc(u8, p.rowBytes());
@@ -308,4 +451,63 @@ test "identical target scores far better than a random one" {
     const hit_p = p.pvalue(p.score(&target, scratch), target.len);
     try std.testing.expect(hit_p < 1e-6);
     try std.testing.expect(random_p > 1e-3);
+}
+
+test "rna SSV detects both strands and respects strand flag" {
+    const gpa = std.testing.allocator;
+    const query = "AACUCCGGAAUGUUCCCAGGUACAAUCCUGGCCAAUUUGGGCCAAACCGGUUGGCA";
+    const m = query.len;
+    const mat = try gpa.alloc(f32, m * 4);
+    defer gpa.free(mat);
+    var bg: [hmm_mod.max_k]f32 = @splat(0);
+    for (0..4) |x| bg[x] = 0.25;
+    for (0..m) |k| {
+        for (0..4) |x| mat[k * 4 + x] = 0.13;
+        mat[k * 4 + alphabet.rna_map[query[k]]] = 0.61;
+    }
+    const hmm: Hmm = .{
+        .name = @constCast("rna_t"),
+        .alphabet_kind = .rna,
+        .k = 4,
+        .m = m,
+        .max_length = 139,
+        .mat = mat,
+        .bg = bg,
+        .msv_mu = -9.1329,
+        .msv_lambda = 0.76810,
+    };
+    var p = try Profile.init(gpa, &hmm);
+    defer p.deinit(gpa);
+    const scratch = try gpa.alloc(u8, p.rowBytes());
+    defer gpa.free(scratch);
+
+    // Check ssvMinXe agrees with rawFromXe + pvalue.
+    const thresh = p.ssvMinXe(0.04);
+    const tjb = p.ssvTjb();
+    for (0..256) |xe| {
+        const pass = p.pvalue(Profile.rawFromXe(@intCast(xe), p.tec, tjb), p.max_length) <= 0.04;
+        if (xe < 255 - p.bias) {
+            try std.testing.expectEqual(pass, xe >= thresh);
+        } else {
+            try std.testing.expect(xe >= thresh);
+        }
+    }
+
+    var fwd: [120]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&fwd) |*c| c.* = prng.random().uintLessThan(u8, 4);
+    try std.testing.expect(!p.scoreSsv(&fwd, .both, 1e-3, scratch));
+
+    // Plant forward hit.
+    for (query, 0..) |ch, i| fwd[30 + i] = alphabet.rna_map[ch];
+    try std.testing.expect(p.scoreSsv(&fwd, .both, 1e-3, scratch));
+    try std.testing.expect(p.scoreSsv(&fwd, .watson, 1e-3, scratch));
+    try std.testing.expect(!p.scoreSsv(&fwd, .crick, 1e-3, scratch));
+
+    // Build reverse complement of fwd.
+    var rev: [120]u8 = undefined;
+    for (0..fwd.len) |i| rev[fwd.len - 1 - i] = alphabet.rna_complement[fwd[i]];
+    try std.testing.expect(p.scoreSsv(&rev, .both, 1e-3, scratch));
+    try std.testing.expect(p.scoreSsv(&rev, .crick, 1e-3, scratch));
+    try std.testing.expect(!p.scoreSsv(&rev, .watson, 1e-3, scratch));
 }

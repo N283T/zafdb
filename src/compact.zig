@@ -210,6 +210,9 @@ pub fn compact(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !
     if (src_store.meta().version != 0 or src_store.seq_order != .source or src_store.seq_codec != .raw) {
         return error.SourceMustBeV0;
     }
+    if (opts.seq_codec == .base20 and src_store.alphabet_kind != .amino) {
+        return error.UnsupportedCodec;
+    }
     const n_unique = src_store.n_unique;
     try log.print("compact: {s} -> {s} (order={t}, codec={t}, seq_level={d}, hdr_level={d}, chunk={d} MiB, threads={d})\n", .{
         opts.src_dir,
@@ -496,13 +499,19 @@ pub fn compact(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !
         // Even better: new_id already encodes len via seq.runs, or writing (rel_id: u32, len: u32, bytes) is super simple.
         const src_res = src_store.res_file.?;
         const read_batch_ids: usize = 1 << 16;
+        const read_batch_bytes: u64 = 64 << 20;
         var rbuf: std.ArrayList(u8) = .empty;
         defer rbuf.deinit(gpa);
         var id: usize = 0;
         var next_report: u64 = 32 << 30;
         while (id < n_unique) {
-            const end = @min(n_unique, id + read_batch_ids);
             const lo = src_store.off.u64At(id);
+            var end = id;
+            while (end < n_unique and end - id < read_batch_ids) {
+                const next_hi = src_store.off.u64At(end + 1);
+                if (end > id and next_hi - lo > read_batch_bytes) break;
+                end += 1;
+            }
             const hi = src_store.off.u64At(end);
             const rlen: usize = @intCast(hi - lo);
             try rbuf.resize(gpa, rlen);
