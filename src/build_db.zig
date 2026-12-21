@@ -54,7 +54,15 @@ const OutFile = struct {
     }
 
     fn close(self: *OutFile, gpa: std.mem.Allocator, io: Io) !void {
+        defer {
+            self.file.close(io);
+            gpa.free(self.buffer);
+            gpa.destroy(self);
+        }
         try self.w().flush();
+    }
+
+    fn abort(self: *OutFile, gpa: std.mem.Allocator, io: Io) void {
         self.file.close(io);
         gpa.free(self.buffer);
         gpa.destroy(self);
@@ -144,6 +152,13 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
     }
 
     const cwd = Io.Dir.cwd();
+    // Verify all inputs can be opened before creating out_dir or allocating
+    // the large hash table.
+    for (opts.inputs) |input| {
+        const f = try cwd.openFile(io, input.path, .{});
+        f.close(io);
+    }
+
     try cwd.createDir(io, opts.out_dir, .default_dir);
     var dir = try cwd.openDir(io, opts.out_dir, .{});
     defer dir.close(io);
@@ -152,7 +167,11 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
     defer table.deinit();
 
     const res = try OutFile.create(gpa, io, dir, "seq.res");
+    var res_open = true;
+    errdefer if (res_open) res.abort(gpa, io);
     const off = try OutFile.create(gpa, io, dir, "seq.off");
+    var off_open = true;
+    errdefer if (off_open) off.abort(gpa, io);
     try off.writeInt(u64, 0);
 
     const stats = try gpa.alloc(DbStats, opts.inputs.len);
@@ -170,8 +189,14 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
 
         var name_buf: [96]u8 = undefined;
         const ids = try OutFile.create(gpa, io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.ids", .{input.name}));
+        var ids_open = true;
+        errdefer if (ids_open) ids.abort(gpa, io);
         const hdr = try OutFile.create(gpa, io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.hdr", .{input.name}));
+        var hdr_open = true;
+        errdefer if (hdr_open) hdr.abort(gpa, io);
         const hdroff = try OutFile.create(gpa, io, dir, try std.fmt.bufPrint(&name_buf, "db.{s}.hdroff", .{input.name}));
+        var hdroff_open = true;
+        errdefer if (hdroff_open) hdroff.abort(gpa, io);
         try hdroff.writeInt(u64, 0);
 
         var sink: DbSink = .{ .table = &table, .res = res, .off = off, .ids = ids, .hdr = hdr, .hdroff = hdroff, .stats = st, .bit = st.bit };
@@ -207,8 +232,11 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
         st.header_bytes = hdr.bytes;
         st.ignored_bytes = scanner.ignored_bytes;
         st.residue_counts = scanner.code_counts;
+        ids_open = false;
         try ids.close(gpa, io);
+        hdr_open = false;
         try hdr.close(gpa, io);
+        hdroff_open = false;
         try hdroff.close(gpa, io);
         st.seconds = seconds(io, t0);
         try log.print("[{s}] done in {d:.0} s: records={d} new_unique={d} shared_with_earlier={d} duplicate_within={d}\n", .{ input.name, st.seconds, st.records, st.new_unique, st.shared_with_earlier, st.duplicate_within });
@@ -216,11 +244,16 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
     }
 
     const unique_residues = res.bytes;
+    res_open = false;
     try res.close(gpa, io);
+    off_open = false;
     try off.close(gpa, io);
     {
         const mask_file = try OutFile.create(gpa, io, dir, "seq.mask");
+        var mask_open = true;
+        errdefer if (mask_open) mask_file.abort(gpa, io);
         try mask_file.writeAll(table.masks[0..table.ids()]);
+        mask_open = false;
         try mask_file.close(gpa, io);
     }
     try writeMeta(gpa, io, dir, &table, stats, unique_residues, seconds(io, t_all), opts.capacity_log2);
@@ -332,7 +365,10 @@ fn writeMeta(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, table: *const SeqTable
         .mask_groups = groups.items,
     };
     const out = try OutFile.create(gpa, io, dir, "meta.json");
+    var out_open = true;
+    errdefer if (out_open) out.abort(gpa, io);
     try std.json.Stringify.value(meta, .{ .whitespace = .indent_2 }, out.w());
     try out.writeAll("\n");
+    out_open = false;
     try out.close(gpa, io);
 }

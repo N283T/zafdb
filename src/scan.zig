@@ -5,11 +5,24 @@
 //! at most `max_p` are written, sorted, to `<out>/<query>.pass` (u32 LE).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const hmm_mod = @import("hmm.zig");
 const msv = @import("msv.zig");
 const Mapped = @import("mapped.zig").Mapped;
-const gpu_scan = @import("gpu_scan.zig");
+
+const has_metal = builtin.os.tag == .macos;
+const gpu_scan = if (has_metal) @import("gpu_scan.zig") else struct {
+    pub const Result = struct {
+        residues: u64 = 0,
+        scored: u64 = 0,
+        gpu_seconds: f64 = 0,
+        read_seconds: f64 = 0,
+        read_wait_seconds: f64 = 0,
+        chunks: u64 = 0,
+        retries: u64 = 0,
+    };
+};
 
 pub const Options = struct {
     db_dir: []const u8,
@@ -34,24 +47,25 @@ const GpuRunner = struct {
     io: Io,
     shared: *Shared,
     pass: []std.ArrayList(u32),
-    log: *Io.Writer,
+    log_buf: Io.Writer.Allocating,
     result: gpu_scan.Result = .{},
     err: ?anyerror = null,
 
     fn run(self: *GpuRunner) void {
+        if (!has_metal) {
+            self.err = error.GpuNotSupported;
+            self.shared.failed.store(true, .release);
+            return;
+        }
         const sh = self.shared;
-        // The GPU path logs only at setup; give it a private writer so that
-        // it does not race with the progress output of the main thread.
-        var buf: [4096]u8 = undefined;
-        var w = Io.File.stderr().writerStreaming(self.io, &buf);
-        self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.res_file, sh.off, sh.mask, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_seqs, &w.interface) catch |e| {
+        // Buffer GPU setup/error logs in memory and emit them through the
+        // caller's log writer after joining, avoiding races on stderr.
+        self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.res_file, sh.off, sh.mask, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_seqs, &self.log_buf.writer) catch |e| {
             self.err = e;
-            w.interface.flush() catch {};
             // A chunk the GPU claimed is lost, so the scan cannot complete.
             sh.failed.store(true, .release);
             return;
         };
-        w.interface.flush() catch {};
     }
 };
 
@@ -217,7 +231,27 @@ fn lessU32(_: void, a: u32, b: u32) bool {
     return a < b;
 }
 
+const QuerySummary = struct {
+    name: []const u8,
+    length: usize,
+    passed: usize,
+};
+
+const MsvSummary = struct {
+    seconds: f64,
+    threads: usize,
+    gpu: bool,
+    max_p: f64,
+    input_io: []const u8,
+    worker_io_seconds: f64,
+    worker_compute_seconds: f64,
+    sequences_scored: u64,
+    residues_scored: u64,
+    queries: []const QuerySummary,
+};
+
 pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void {
+    if (opts.gpu and !has_metal) return error.GpuNotSupported;
     const cwd = Io.Dir.cwd();
     var db = try cwd.openDir(io, opts.db_dir, .{});
     defer db.close(io);
@@ -269,7 +303,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     const t0 = Io.Clock.awake.now(io);
     const threads = try gpa.alloc(std.Thread, n_threads);
     defer gpa.free(threads);
-    var gpu: GpuRunner = .{ .gpa = gpa, .io = io, .shared = &shared, .pass = undefined, .log = log };
+    var gpu: GpuRunner = .{ .gpa = gpa, .io = io, .shared = &shared, .pass = undefined, .log_buf = .init(gpa) };
+    defer gpu.log_buf.deinit();
     var gpu_thread: ?std.Thread = null;
     if (opts.gpu) {
         gpu.pass = try gpa.alloc(std.ArrayList(u32), profiles.len);
@@ -297,6 +332,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     }
     for (threads[0..cpu_threads]) |t| t.join();
     if (gpu_thread) |t| t.join();
+    if (gpu.log_buf.written().len > 0) {
+        try log.writeAll(gpu.log_buf.written());
+        try log.flush();
+    }
     const elapsed = secondsSince(io, t0);
     for (workers) |w| if (w.err) |e| return e;
     if (gpu.err) |e| return e;
@@ -328,12 +367,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     const io_s = @as(f64, @floatFromInt(io_ns)) / 1e9;
     const compute_s = @as(f64, @floatFromInt(compute_ns)) / 1e9;
     var total_cells: f64 = 0;
-    var summary: std.ArrayList(u8) = .empty;
-    defer summary.deinit(gpa);
-    var sw: Io.Writer.Allocating = .fromArrayList(gpa, &summary);
-    const s = &sw.writer;
-    try s.print("{{\n  \"seconds\": {d:.3},\n  \"threads\": {d},\n  \"max_p\": {e},\n  \"input_io\": \"{t}\",\n  \"worker_io_seconds\": {d:.3},\n  \"worker_compute_seconds\": {d:.3},\n  \"sequences_scored\": {d},\n  \"residues_scored\": {d},\n  \"queries\": [\n", .{ elapsed, n_threads, opts.max_p, opts.input_io, io_s, compute_s, scored, residues });
-    for (profiles, 0..) |*p, qi| {
+    const query_summaries = try gpa.alloc(QuerySummary, profiles.len);
+    defer gpa.free(query_summaries);
+    for (profiles, query_summaries, 0..) |*p, *qs, qi| {
         var merged: std.ArrayList(u32) = .empty;
         defer merged.deinit(gpa);
         for (workers) |w| try merged.appendSlice(gpa, w.pass[qi].items);
@@ -345,18 +381,152 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         defer f.close(io);
         try f.writeStreamingAll(io, std.mem.sliceAsBytes(merged.items));
         total_cells += @as(f64, @floatFromInt(residues)) * @as(f64, @floatFromInt(p.m));
-        try s.print("    {{\"name\": \"{s}\", \"length\": {d}, \"passed\": {d}}}{s}\n", .{ p.name, p.m, merged.items.len, if (qi + 1 < profiles.len) "," else "" });
+        qs.* = .{ .name = p.name, .length = p.m, .passed = merged.items.len };
         try log.print("msv: {s} (M={d}) passed={d}\n", .{ p.name, p.m, merged.items.len });
     }
-    try s.writeAll("  ]\n}\n");
+    var summary: std.ArrayList(u8) = .empty;
+    defer summary.deinit(gpa);
+    var sw: Io.Writer.Allocating = .fromArrayList(gpa, &summary);
+    try std.json.Stringify.value(MsvSummary{
+        .seconds = elapsed,
+        .threads = n_threads,
+        .gpu = opts.gpu,
+        .max_p = opts.max_p,
+        .input_io = @tagName(opts.input_io),
+        .worker_io_seconds = io_s,
+        .worker_compute_seconds = compute_s,
+        .sequences_scored = scored,
+        .residues_scored = residues,
+        .queries = query_summaries,
+    }, .{ .whitespace = .indent_2 }, &sw.writer);
+    try sw.writer.writeByte('\n');
     summary = sw.toArrayList();
     const sf = try out.createFile(io, "msv.json", .{});
     defer sf.close(io);
     try sf.writeStreamingAll(io, summary.items);
-    try log.print("msv: done in {d:.1} s, {d:.1} Gcells/s total; worker time io={d:.0} s compute={d:.0} s, {d:.2} Gcells/s per compute-second\n", .{ elapsed, total_cells / elapsed / 1e9, io_s, compute_s, total_cells / compute_s / 1e9 });
+    const compute_rate = if (compute_s > 0) total_cells / compute_s / 1e9 else 0;
+    try log.print("msv: done in {d:.1} s, {d:.1} Gcells/s total; worker time io={d:.0} s compute={d:.0} s, {d:.2} Gcells/s per compute-second\n", .{ elapsed, total_cells / @max(elapsed, 1e-9) / 1e9, io_s, compute_s, compute_rate });
     try log.flush();
 }
 
 fn secondsSince(io: Io, t0: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) / 1e9;
+}
+
+test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const build_db = @import("build_db.zig");
+    const dump_mod = @import("dump.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    // Write two small FASTA databases with one shared sequence and a hit to our query.
+    const query = "MKTAYIAKQRQISFVKSHFSRQLEERLGLI";
+    const fa1 = try std.fmt.allocPrint(gpa, "{s}/db1.fa", .{root});
+    defer gpa.free(fa1);
+    const fa2 = try std.fmt.allocPrint(gpa, "{s}/db2.fa", .{root});
+    defer gpa.free(fa2);
+    {
+        const f = try tmp.dir.createFile(io, "db1.fa", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, ">hit1 desc\n" ++ query ++ "AAAA\n>decoy1\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n");
+    }
+    {
+        const f = try tmp.dir.createFile(io, "db2.fa", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, ">shared\n" ++ query ++ "AAAA\n>decoy2\nWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n");
+    }
+
+    const store = try std.fmt.allocPrint(gpa, "{s}/store", .{root});
+    defer gpa.free(store);
+    var discard_buf: [256]u8 = undefined;
+    var discard = Io.Writer.Discarding.init(&discard_buf);
+    try build_db.build(gpa, gpa, io, .{
+        .out_dir = store,
+        .inputs = &.{ .{ .name = "db1", .path = fa1 }, .{ .name = "db2", .path = fa2 } },
+        .capacity_log2 = 8,
+    }, &discard.writer);
+
+    // Roundtrip dump check for db1.
+    var dump_out: Io.Writer.Allocating = .init(gpa);
+    defer dump_out.deinit();
+    const n_dumped = try dump_mod.dump(io, store, "db1", &dump_out.writer);
+    try std.testing.expectEqual(@as(u64, 2), n_dumped);
+    try std.testing.expectEqualStrings(">hit1 desc\n" ++ query ++ "AAAA\n>decoy1\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n", dump_out.written());
+
+    // Build a minimal valid HMMER3 amino model matching `query`.
+    const hmm_path = try std.fmt.allocPrint(gpa, "{s}/q.hmm", .{root});
+    defer gpa.free(hmm_path);
+    {
+        var hmm_text: Io.Writer.Allocating = .init(gpa);
+        defer hmm_text.deinit();
+        const w = &hmm_text.writer;
+        try w.writeAll("HMMER3/f [3.4 | Aug 2023]\nNAME  qtest\nLENG  30\nALPH  amino\nSTATS LOCAL MSV       -8.0000  0.70000\nHMM          A C D E F G H I K L M N P Q R S T V W Y\n            m->m m->i m->d i->m i->i d->m d->d\n");
+        const alphabet = @import("alphabet.zig");
+        for (query, 0..) |ch, k| {
+            const target_code = alphabet.map[ch];
+            try w.print("{d:>6}", .{k + 1});
+            for (0..20) |x| {
+                const neg_log: f64 = if (x == target_code) -@log(@as(f64, 0.81)) else -@log(@as(f64, 0.01));
+                try w.print(" {d:.5}", .{neg_log});
+            }
+            try w.writeAll(" 1 a - - -\n");
+            for (0..20) |_| try w.writeAll(" 2.99573");
+            try w.writeAll("\n 0 0 0 0 0 0 0\n");
+        }
+        try w.writeAll("//\n");
+        const hf = try tmp.dir.createFile(io, "q.hmm", .{});
+        defer hf.close(io);
+        try hf.writeStreamingAll(io, hmm_text.written());
+    }
+
+    const out_cpu = try std.fmt.allocPrint(gpa, "{s}/out_cpu", .{root});
+    defer gpa.free(out_cpu);
+    try run(gpa, io, .{
+        .db_dir = store,
+        .out_dir = out_cpu,
+        .hmm_paths = &.{hmm_path},
+        .max_p = 1e-3,
+        .threads = 2,
+    }, &discard.writer);
+
+    const cpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_cpu});
+    defer gpa.free(cpu_pass_path);
+    const cpu_pass = try Io.Dir.cwd().readFileAlloc(io, cpu_pass_path, gpa, .limited(1 << 20));
+    defer gpa.free(cpu_pass);
+    try std.testing.expectEqual(@as(usize, 4), cpu_pass.len); // exactly 1 hit (id 0)
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, cpu_pass[0..4], .little));
+
+    // Verify extract returns only the passing record.
+    var set = try dump_mod.loadPass(gpa, io, cpu_pass_path, 3);
+    defer set.deinit(gpa);
+    var ext_out: Io.Writer.Allocating = .init(gpa);
+    defer ext_out.deinit();
+    const n_ext = try dump_mod.extract(gpa, io, store, "db2", &set, 2, &ext_out.writer);
+    try std.testing.expectEqual(@as(u64, 1), n_ext);
+    try std.testing.expectEqualStrings(">shared\n" ++ query ++ "AAAA\n", ext_out.written());
+
+    // On macOS, verify GPU scan produces the exact same pass bytes as CPU scan.
+    if (has_metal) {
+        const out_gpu = try std.fmt.allocPrint(gpa, "{s}/out_gpu", .{root});
+        defer gpa.free(out_gpu);
+        try run(gpa, io, .{
+            .db_dir = store,
+            .out_dir = out_gpu,
+            .hmm_paths = &.{hmm_path},
+            .max_p = 1e-3,
+            .gpu = true,
+            .cpu_with_gpu = 0,
+        }, &discard.writer);
+        const gpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_gpu});
+        defer gpa.free(gpu_pass_path);
+        const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
+        defer gpa.free(gpu_pass);
+        try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+    }
 }

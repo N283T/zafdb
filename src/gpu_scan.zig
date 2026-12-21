@@ -171,7 +171,7 @@ pub fn scan(
     const n = mask.len;
     var bufs: [2][]align(std.heap.page_size_min) u8 = .{ &.{}, &.{} };
     defer for (bufs) |b| if (b.len > 0) std.heap.page_allocator.free(b);
-    var cur = claim(next, n) orelse return st.result;
+    var cur = claimNonEmpty(next, done, n, mask, db_mask, off) orelse return st.result;
     {
         const t0 = Io.Clock.awake.now(io);
         try ensure(&bufs[0], cur.bytes(off));
@@ -182,7 +182,7 @@ pub fn scan(
     }
     var idx: usize = 0;
     while (true) {
-        const nxt = claim(next, n);
+        const nxt = claimNonEmpty(next, done, n, mask, db_mask, off);
         var reader: Reader = undefined;
         var thread: ?std.Thread = null;
         if (nxt) |r| {
@@ -211,8 +211,9 @@ const chunk_ids: usize = 1 << 20;
 const max_dispatches = 4096;
 /// Attempts per chunk and query before a GPU failure is fatal.
 const max_attempts = 5;
-/// DP cells per dispatch; keeps each command buffer to a few milliseconds.
-const cells_per_dispatch: u64 = 1_000_000_000;
+/// DP cells per dispatch; keeps each command buffer short enough for the
+/// window server watchdog while avoiding submission overhead on fast GPUs.
+const cells_per_dispatch: u64 = 4_000_000_000;
 
 const Range = struct {
     start: usize,
@@ -227,6 +228,24 @@ fn claim(next: *std.atomic.Value(usize), n: usize) ?Range {
     const start = next.fetchAdd(chunk_ids, .monotonic);
     if (start >= n) return null;
     return .{ .start = start, .end = @min(n, start + chunk_ids) };
+}
+
+fn hasSelected(mask: []const u8, db_mask: u8, off: Mapped, r: Range) bool {
+    if (db_mask == 0) return false;
+    for (r.start..r.end) |id| {
+        if (mask[id] & db_mask != 0 and off.u64At(id + 1) > off.u64At(id)) return true;
+    }
+    return false;
+}
+
+/// Claim chunks until one contains at least one selected non-empty sequence;
+/// immediately mark empty chunks as done without allocating or wrapping buffers.
+fn claimNonEmpty(next: *std.atomic.Value(usize), done: *std.atomic.Value(usize), n: usize, mask: []const u8, db_mask: u8, off: Mapped) ?Range {
+    while (claim(next, n)) |r| {
+        if (hasSelected(mask, db_mask, off, r)) return r;
+        _ = done.fetchAdd(r.end - r.start, .monotonic);
+    }
+    return null;
 }
 
 fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64) !void {
