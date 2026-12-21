@@ -21,7 +21,7 @@ const usage =
     \\  zafdb compact SRC_V0 DST_V1 [--seq-order mask_len|source] [--within-run mid|none] [--seq-codec zstd|base20] [--seq-level N] [--hdr-level N] [--chunk-bytes N] [--hdr-block-recs N] [--threads N]
     \\  zafdb info [--json] DIR
     \\  zafdb dump DIR NAME
-    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--strand both|watson|crick] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
+    \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--vit-p P] [--strand both|watson|crick] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
     \\  zafdb extract DIR NAME PASSFILE
     \\
     \\--passive-io:
@@ -51,7 +51,9 @@ const usage =
     \\  Score every unique sequence against each query profile (HMMER3 text
     \\  format, e.g. from `hmmbuild --singlemx`) with an 8-bit MSV filter (amino)
     \\  or SSV filter (RNA). Writes OUTDIR/<query>.pass (sorted u32 ids) and msv.json.
-    \\  --max-p P     P-value cutoff (default: 0.001 for amino, 0.04 for RNA)
+    \\  --max-p P     P-value cutoff (default: 0.001 for amino, 0.025 for RNA)
+    \\  --vit-p P     RNA Stage 2 16-bit Viterbi P-value cutoff (default: 0.006;
+    \\                0 disables Stage 2; unused for amino)
     \\  --strand S    RNA strand to scan: both (default), watson, or crick
     \\  --threads N   Worker threads (default: all CPUs)
     \\  --dbs SPEC    Databases to score: comma-separated names (e.g. uniprot,uniref90)
@@ -212,6 +214,7 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
     while (i < args.len) : (i += 1) {
         const a = args[i];
         const takes_value = std.mem.eql(u8, a, "--db") or std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--max-p") or
+            std.mem.eql(u8, a, "--vit-p") or
             std.mem.eql(u8, a, "--strand") or
             std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "--dbs") or std.mem.eql(u8, a, "--input-io") or
             std.mem.eql(u8, a, "--gpu-cpu-threads");
@@ -228,6 +231,8 @@ fn runMsv(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.
         const v = args[i];
         if (std.mem.eql(u8, a, "--db")) opts.db_dir = v else if (std.mem.eql(u8, a, "--out")) opts.out_dir = v else if (std.mem.eql(u8, a, "--max-p")) {
             opts.max_p = std.fmt.parseFloat(f64, v) catch return usageError(stderr, "bad --max-p");
+        } else if (std.mem.eql(u8, a, "--vit-p")) {
+            opts.vit_p = std.fmt.parseFloat(f64, v) catch return usageError(stderr, "bad --vit-p");
         } else if (std.mem.eql(u8, a, "--strand")) {
             opts.strand = std.meta.stringToEnum(msv.Strand, v) orelse return usageError(stderr, "--strand must be both, watson, or crick");
         } else if (std.mem.eql(u8, a, "--threads")) {
@@ -344,6 +349,7 @@ test {
     _ = @import("seqtable.zig");
     _ = @import("hmm.zig");
     _ = @import("msv.zig");
+    _ = @import("viterbi.zig");
     _ = @import("codec.zig");
     _ = @import("zstd.zig");
     _ = @import("meta.zig");

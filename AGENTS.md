@@ -20,7 +20,7 @@
 - Protein: `jackhmmer -N 1` scores each target independently, so scanning unique sequences once and restoring `-Z <original records>` reproduces full `jackhmmer` `hits.sto` and non-comment `hits.tbl` rows byte-for-byte.
 - RNA: `nhmmer --rna` expects `-Z <total_residues / 1e6>` (single-strand megabases; `nhmmer` doubles it internally when searching both strands) and `--F3 0.02` for queries `< 50 nt` (`0.00001` otherwise). Reproduces `nhmmer` `hits.sto` and non-comment `hits.tbl` rows byte-for-byte.
 - `tools/af3_search.py` omits `--domZ` by default so outputs stay byte-identical to unsharded `jackhmmer`; pass `--dom-z` only when matching AF3 sharded `--domZ` behavior.
-- CPU and Metal GPU MSV/SSV kernels must produce identical `.pass` sets (same 8-bit saturating third-bit arithmetic, base 190, CPU-precomputed per-length `tjb`/`minPassingXj` for protein and `ssvXb`/`ssvMinXe` for RNA).
+- CPU and Metal GPU MSV/SSV (+ RNA Stage 2 Viterbi) kernels must produce identical `.pass` sets (same 8-bit saturating third-bit arithmetic, base 190, CPU-precomputed per-length `tjb`/`minPassingXj` for protein, `ssvXb`/`ssvMinXe` and deterministic `passSsvWindows` for RNA).
 - `zafdb extract` must emit candidate records in source file order with their original headers.
 - On-disk binary layout is specified in `docs/format.md`.
 

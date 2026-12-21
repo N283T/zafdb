@@ -93,7 +93,7 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
       }
       const dp_t xe = simd_max(mx);
       if (xe >= thresh) {
-        if (lane == 0) passed[target_idx] = 1;
+        if (lane == 0) passed[target_idx * 2u + (rev ? 1u : 0u)] = 1;
         break;
       }
     }

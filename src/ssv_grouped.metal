@@ -115,7 +115,7 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
     if (active) {
       bool finished = false;
       if (xe >= thresh) {
-        if (g == 0) passed[target_idx] = 1;
+        if (g == 0) passed[target_idx * 2u + (rev ? 1u : 0u)] = 1;
         finished = true;
       } else {
         i = rev ? (i - 1u) : (i + 1u);

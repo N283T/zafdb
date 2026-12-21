@@ -16,6 +16,7 @@ const Io = std.Io;
 const metal = @import("metal.zig");
 const msv = @import("msv.zig");
 const store_mod = @import("store.zig");
+const viterbi = @import("viterbi.zig");
 const zstd = @import("zstd.zig");
 const Mapped = @import("mapped.zig").Mapped;
 
@@ -125,9 +126,12 @@ pub fn scan(
     gpa: std.mem.Allocator,
     io: Io,
     profiles: []const msv.Profile,
+    vit_profiles: ?[]const viterbi.VitProfile,
     store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
+    vit_p: ?f64,
+    vit_threads: usize,
     strand: msv.Strand,
     pass: []std.ArrayList(u32),
     /// Shared with CPU workers: for v0 raw stores, next unclaimed sequence id
@@ -172,16 +176,19 @@ pub fn scan(
         .io = io,
         .dev = &dev,
         .queries = queries,
+        .vit_profiles = vit_profiles,
         .store = store,
         .db_mask = db_mask,
         .max_p = max_p,
+        .vit_p = vit_p,
+        .vit_threads = vit_threads,
         .strand = strand,
         .pass = pass,
         .log = log,
         .starts = try dev.buffer((max_chunk_ids + 1) * 4),
-        .out = try dev.buffer(max_chunk_ids * if (is_rna) @as(usize, 1) else @as(usize, 2)),
+        .out = try dev.buffer(max_chunk_ids * 2),
         .counter = try dev.buffer(max_dispatches * 4),
-        .out_long = try dev.buffer(max_chunk_ids * if (is_rna) @as(usize, 1) else @as(usize, 2)),
+        .out_long = try dev.buffer(max_chunk_ids * 2),
         .counter_long = try dev.buffer(max_dispatches * 4),
         .sel = try dev.buffer(max_chunk_ids * 4),
     };
@@ -340,14 +347,64 @@ const Reader = struct {
     }
 };
 
+const VitCand = struct {
+    li: u32,
+    w_hit: bool,
+    c_hit: bool,
+};
+
+const VitWorker = struct {
+    gpa: std.mem.Allocator,
+    p: *const msv.Profile,
+    vp: *const viterbi.VitProfile,
+    buf: []const u8,
+    st: [*]const u32,
+    cands: []const VitCand,
+    hits: []u8,
+    ssv_thresh: u8,
+    vit_p: f64,
+    next: *std.atomic.Value(usize),
+    err: ?anyerror = null,
+
+    fn run(self: *VitWorker) void {
+        self.loop() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn loop(self: *VitWorker) !void {
+        const ssv_scratch = try self.gpa.alloc(u8, self.p.rowBytes());
+        defer self.gpa.free(ssv_scratch);
+        const vit_scratch = try self.gpa.alloc(i16, self.vp.scratchShorts());
+        defer self.gpa.free(vit_scratch);
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.cands.len) break;
+            const c = self.cands[idx];
+            const seq = self.buf[self.st[c.li]..self.st[c.li + 1]];
+            var hit = false;
+            if (c.w_hit) {
+                hit = viterbi.passSsvWindows(self.p, self.vp, seq, false, self.ssv_thresh, self.vit_p, ssv_scratch, vit_scratch, 0);
+            }
+            if (!hit and c.c_hit) {
+                hit = viterbi.passSsvWindows(self.p, self.vp, seq, true, self.ssv_thresh, self.vit_p, ssv_scratch, vit_scratch, 0);
+            }
+            self.hits[idx] = if (hit) 1 else 0;
+        }
+    }
+};
+
 const State = struct {
     gpa: std.mem.Allocator,
     io: Io,
     dev: *const metal.Device,
     queries: []GpuQuery,
+    vit_profiles: ?[]const viterbi.VitProfile,
     store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
+    vit_p: ?f64,
+    vit_threads: usize,
     strand: msv.Strand,
     pass: []std.ArrayList(u32),
     log: *Io.Writer,
@@ -370,6 +427,8 @@ const State = struct {
     ssv_work_long_cap: usize = 0,
     ssv_short_tmp: std.ArrayList(SsvWork) = .empty,
     ssv_long_tmp: std.ArrayList(SsvWork) = .empty,
+    vit_cands: std.ArrayList(VitCand) = .empty,
+    vit_hits: std.ArrayList(u8) = .empty,
     result: Result = .{},
 
     fn deinit(self: *State) void {
@@ -384,6 +443,8 @@ const State = struct {
         if (self.ssv_work_long) |*b| b.deinit();
         self.ssv_short_tmp.deinit(self.gpa);
         self.ssv_long_tmp.deinit(self.gpa);
+        self.vit_cands.deinit(self.gpa);
+        self.vit_hits.deinit(self.gpa);
     }
 
     fn ensureWorkBuf(self: *State, buf: *?metal.Buffer, cap: *usize, items: []const SsvWork) !void {
@@ -542,7 +603,7 @@ const State = struct {
         const do_watson = self.strand == .both or self.strand == .watson;
         const do_crick = self.strand == .both or self.strand == .crick;
 
-        for (self.queries, self.pass) |*q, *list| {
+        for (self.queries, self.pass, 0..) |*q, *list, qi| {
             const p = q.profile;
             const thresh: u32 = p.ssvMinXe(self.max_p);
             const xb: u32 = p.ssvXb();
@@ -629,11 +690,11 @@ const State = struct {
             while (true) : (attempt += 1) {
                 if (nd_short > 0) {
                     @memset(self.counter.contents()[0 .. nd_short * 4], 0);
-                    @memset(self.out.contents()[0..count], 0);
+                    @memset(self.out.contents()[0 .. count * 2], 0);
                 }
                 if (nd_long > 0) {
                     @memset(self.counter_long.contents()[0 .. nd_long * 4], 0);
-                    @memset(self.out_long.contents()[0..count], 0);
+                    @memset(self.out_long.contents()[0 .. count * 2], 0);
                 }
                 metal.runAll(self.dev, dispatches[0..nd], self.log) catch |e| {
                     if (attempt + 1 < max_attempts) {
@@ -647,8 +708,68 @@ const State = struct {
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
             const p_short = self.out.contents();
             const p_long = self.out_long.contents();
+            if (self.vit_profiles) |vps| {
+                if (self.vit_p) |vp_cutoff| {
+                    self.vit_cands.clearRetainingCapacity();
+                    for (sel[0..n_sel]) |li| {
+                        const w_hit = (nd_short > 0 and p_short[li * 2] != 0) or (nd_long > 0 and p_long[li * 2] != 0);
+                        const c_hit = (nd_short > 0 and p_short[li * 2 + 1] != 0) or (nd_long > 0 and p_long[li * 2 + 1] != 0);
+                        if (w_hit or c_hit) try self.vit_cands.append(self.gpa, .{ .li = li, .w_hit = w_hit, .c_hit = c_hit });
+                    }
+                    const n_cand = self.vit_cands.items.len;
+                    if (n_cand > 0) {
+                        try self.vit_hits.resize(self.gpa, n_cand);
+                        const n_wt = if (n_cand < 64 or self.vit_threads <= 1) 1 else @min(self.vit_threads, n_cand);
+                        if (n_wt == 1) {
+                            var next_idx: std.atomic.Value(usize) = .init(0);
+                            var w: VitWorker = .{
+                                .gpa = self.gpa,
+                                .p = p,
+                                .vp = &vps[qi],
+                                .buf = buf,
+                                .st = st,
+                                .cands = self.vit_cands.items,
+                                .hits = self.vit_hits.items,
+                                .ssv_thresh = @intCast(thresh),
+                                .vit_p = vp_cutoff,
+                                .next = &next_idx,
+                            };
+                            w.run();
+                            if (w.err) |e| return e;
+                        } else {
+                            var next_idx: std.atomic.Value(usize) = .init(0);
+                            const workers = try self.gpa.alloc(VitWorker, n_wt);
+                            defer self.gpa.free(workers);
+                            const handles = try self.gpa.alloc(std.Thread, n_wt);
+                            defer self.gpa.free(handles);
+                            for (workers, handles) |*w, *h| {
+                                w.* = .{
+                                    .gpa = self.gpa,
+                                    .p = p,
+                                    .vp = &vps[qi],
+                                    .buf = buf,
+                                    .st = st,
+                                    .cands = self.vit_cands.items,
+                                    .hits = self.vit_hits.items,
+                                    .ssv_thresh = @intCast(thresh),
+                                    .vit_p = vp_cutoff,
+                                    .next = &next_idx,
+                                };
+                                h.* = try std.Thread.spawn(.{}, VitWorker.run, .{w});
+                            }
+                            for (handles) |h| h.join();
+                            for (workers) |w| if (w.err) |e| return e;
+                        }
+                        for (self.vit_cands.items, self.vit_hits.items) |c, h| {
+                            if (h != 0) try list.append(self.gpa, @intCast(start + c.li));
+                        }
+                    }
+                    continue;
+                }
+            }
             for (sel[0..n_sel]) |li| {
-                const hit = (nd_short > 0 and p_short[li] != 0) or (nd_long > 0 and p_long[li] != 0);
+                const hit = (nd_short > 0 and (p_short[li * 2] != 0 or p_short[li * 2 + 1] != 0)) or
+                    (nd_long > 0 and (p_long[li * 2] != 0 or p_long[li * 2 + 1] != 0));
                 if (hit) try list.append(self.gpa, @intCast(start + li));
             }
         }
