@@ -747,7 +747,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-p",
         default=None,
-        help="MSV/SSV P-value cutoff for zafdb prefilter (default: 0.001 protein, 0.04 RNA)",
+        help="MSV/SSV P-value cutoff for zafdb prefilter (default: 0.001 protein, 0.025 RNA)",
+    )
+    ap.add_argument(
+        "--vit-p",
+        default=None,
+        help="RNA Stage 2 Viterbi P-value cutoff (default: 0.006; 0 disables Stage 2)",
     )
     ap.add_argument(
         "--strand",
@@ -808,7 +813,9 @@ def main(argv: list[str] | None = None) -> int:
         if db not in meta:
             sys.exit(f"error: {db} is not in {args.zafdb}")
     if args.max_p is None:
-        args.max_p = "0.04" if is_rna else "0.001"
+        args.max_p = "0.025" if is_rna else "0.001"
+    if args.vit_p is None and is_rna:
+        args.vit_p = "0.006"
     if args.pdb_seqres is not None:
         if is_rna:
             sys.exit("error: --pdb-seqres is only supported for protein stores")
@@ -870,6 +877,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--dbs",
                 str(mask),
             ]
+            if is_rna and args.vit_p is not None:
+                msv_cmd.extend(["--vit-p", args.vit_p])
             if is_rna and args.strand != "both":
                 msv_cmd.extend(["--strand", args.strand])
             if args.gpu:
@@ -942,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if is_rna:
         summary["strand"] = args.strand
+        summary["vit_p"] = args.vit_p
     if template_results:
         summary["templates"] = template_results
     if a3m_summary:
