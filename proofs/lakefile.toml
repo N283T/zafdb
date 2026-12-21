@@ -1,0 +1,11 @@
+name = "zafdb_proofs"
+version = "0.1.0"
+defaultTargets = ["ZafdbProofs"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+autoImplicit = false
+
+[[lean_lib]]
+name = "ZafdbProofs"

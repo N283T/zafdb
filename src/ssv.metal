@@ -7,7 +7,7 @@
 using namespace metal;
 
 struct SsvParams { uint first; uint n; uint stride; uint bias; uint xb; uint thresh; };
-struct SsvWork { uint start; uint end; uint target_idx; uint rev; };
+struct SsvWork { uint start; uint end; uint target_idx; uint rev; uint strand_base; };
 
 #define N_CODES 18
 #define STRIDE (CELLS * 32)
@@ -23,7 +23,7 @@ constant uchar RNA_COMP[18] = {
 kernel void ssv(device const uchar* res [[buffer(0)]],
                 device const SsvWork* work [[buffer(1)]],
                 device const uchar* costs_dev [[buffer(2)]],
-                device uchar* passed [[buffer(3)]],
+                device atomic_uint* first_hit [[buffer(3)]],
                 device atomic_uint* counter [[buffer(4)]],
                 constant SsvParams& p [[buffer(5)]],
                 ushort lane [[thread_index_in_simdgroup]],
@@ -55,6 +55,7 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
     dp_t dp[CELLS];
     for (uint j = 0; j < CELLS; j++) dp[j] = 0;
     uint i = rev ? b : a;
+    uint pos = w.strand_base;
     for (;;) {
       uint idx;
       if (rev) {
@@ -93,9 +94,12 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
       }
       const dp_t xe = simd_max(mx);
       if (xe >= thresh) {
-        if (lane == 0) passed[target_idx * 2u + (rev ? 1u : 0u)] = 1;
+        if (lane == 0) {
+          atomic_fetch_min_explicit(&first_hit[target_idx * 2u + (rev ? 1u : 0u)], pos, memory_order_relaxed);
+        }
         break;
       }
+      pos++;
     }
   }
 }

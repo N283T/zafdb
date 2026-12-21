@@ -39,7 +39,7 @@ const usage =
     \\
     \\compact:
     \\  Convert a v0 store into a searchable compressed v1 store (requires libzstd
-    \\  via $ZAFDB_LIBZSTD or standard library paths).
+    \\  via $ZAFDB_LIBZSTD, standard paths, PATH zstd, or /nix/store).
     \\
     \\info:
     \\  Show database summary from DIR/meta.json (or raw JSON with --json).
