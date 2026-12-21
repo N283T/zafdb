@@ -9,6 +9,8 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const hmm_mod = @import("hmm.zig");
 const msv = @import("msv.zig");
+const store_mod = @import("store.zig");
+const zstd = @import("zstd.zig");
 const Mapped = @import("mapped.zig").Mapped;
 
 const has_metal = builtin.os.tag == .macos;
@@ -60,7 +62,7 @@ const GpuRunner = struct {
         const sh = self.shared;
         // Buffer GPU setup/error logs in memory and emit them through the
         // caller's log writer after joining, avoiding races on stderr.
-        self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.res_file, sh.off, sh.mask, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_seqs, &self.log_buf.writer) catch |e| {
+        self.result = gpu_scan.scan(self.gpa, self.io, sh.profiles, sh.store, sh.opts.db_mask, sh.opts.max_p, self.pass, &sh.next, &sh.done_units, &self.log_buf.writer) catch |e| {
             self.err = e;
             // A chunk the GPU claimed is lost, so the scan cannot complete.
             sh.failed.store(true, .release);
@@ -77,14 +79,11 @@ pub const InputIo = enum { read, mmap };
 const Shared = struct {
     profiles: []const msv.Profile,
     io: Io,
-    res: []const u8,
-    res_file: Io.File,
-    off: Mapped,
-    mask: []const u8,
-    n: usize,
+    store: *const store_mod.SeqStore,
+    total_units: usize,
     opts: *const Options,
     next: std.atomic.Value(usize) = .init(0),
-    done_seqs: std.atomic.Value(usize) = .init(0),
+    done_units: std.atomic.Value(usize) = .init(0),
     /// Set when a worker or the GPU runner fails; the main thread stops waiting.
     failed: std.atomic.Value(bool) = .init(false),
 };
@@ -95,6 +94,11 @@ const Worker = struct {
     pass: []std.ArrayList(u32),
     scratch: []u8,
     buf: std.ArrayList(u8) = .empty,
+    comp_buf: std.ArrayList(u8) = .empty,
+    exc_buf: std.ArrayList(u8) = .empty,
+    starts: std.ArrayList(u32) = .empty,
+    masks: std.ArrayList(u8) = .empty,
+    dctx: zstd.DCtx = .{ .ptr = null, .lib = null },
     io_ns: u64 = 0,
     compute_ns: u64 = 0,
     residues: u64 = 0,
@@ -103,15 +107,15 @@ const Worker = struct {
 
     /// Score ids start..end of `block` against one profile, keeping
     /// `n_slots` targets in flight.
-    fn scoreBlock(self: *Worker, p: *const msv.Profile, list: *std.ArrayList(u32), block: []const u8, lo: u64, start: usize, end: usize) !void {
+    fn scoreBlock(self: *Worker, p: *const msv.Profile, list: *std.ArrayList(u32), block: []const u8, start: usize, count: usize) !void {
         const sh = self.shared;
         var slots: [n_slots]msv.Profile.Slot = undefined;
         for (&slots, 0..) |*sl, i| sl.* = .initScratch(self.scratch[i * 2 * p.mp ..][0 .. 2 * p.mp], p.mp);
         var active: [n_slots]bool = @splat(false);
-        var next = start;
+        var next_local: usize = 0;
         var live: usize = 0;
         for (&slots, &active) |*sl, *a| {
-            if (self.nextTarget(&next, end, block, lo)) |t| {
+            if (self.nextTarget(&next_local, count, start, block)) |t| {
                 p.begin(sl, t.seq, t.id);
                 a.* = true;
                 live += 1;
@@ -124,7 +128,7 @@ const Worker = struct {
                     p.step(sl);
                     if (sl.done()) {
                         if (p.pvalue(p.finish(sl), sl.seq.len) <= sh.opts.max_p) try list.append(self.gpa, sl.tag);
-                        if (self.nextTarget(&next, end, block, lo)) |t| {
+                        if (self.nextTarget(&next_local, count, start, block)) |t| {
                             p.begin(sl, t.seq, t.id);
                         } else {
                             active[si] = false;
@@ -137,18 +141,16 @@ const Worker = struct {
     }
 
     /// Fill the parts of `buf` (residues lo.. of ids start..end) that hold
-    /// selected sequences. Runs of selected sequences closer than `max_gap`
-    /// bytes are read together; with every database selected this is one
-    /// read for the whole chunk. Unselected parts are left unread.
-    fn readSelected(self: *Worker, start: usize, end: usize, lo: u64) !void {
+    /// selected sequences (v0 raw store).
+    fn readSelected(self: *Worker, count: usize, lo: u64) !void {
         const sh = self.shared;
         const max_gap = 1 << 20;
         var run_a: ?u64 = null;
         var run_b: u64 = 0;
-        for (start..end) |id| {
-            if (sh.mask[id] & sh.opts.db_mask == 0) continue;
-            const a = sh.off.u64At(id);
-            const b = sh.off.u64At(id + 1);
+        for (0..count) |i| {
+            if (self.masks.items[i] & sh.opts.db_mask == 0) continue;
+            const a = lo + self.starts.items[i];
+            const b = lo + self.starts.items[i + 1];
             if (run_a != null and a <= run_b + max_gap) {
                 run_b = b;
                 continue;
@@ -163,26 +165,28 @@ const Worker = struct {
     fn readRange(self: *Worker, a: u64, b: u64, lo: u64) !void {
         if (a == b) return;
         const sh = self.shared;
-        try @import("mapped.zig").readAllAt(sh.io, sh.res_file, self.buf.items[a - lo .. b - lo], a);
+        try @import("mapped.zig").readAllAt(sh.io, sh.store.res_file.?, self.buf.items[a - lo .. b - lo], a);
     }
 
     const Target = struct { seq: []const u8, id: u32 };
 
-    fn nextTarget(self: *Worker, next: *usize, end: usize, block: []const u8, lo: u64) ?Target {
+    fn nextTarget(self: *Worker, next_local: *usize, count: usize, start: usize, block: []const u8) ?Target {
         const sh = self.shared;
-        while (next.* < end) {
-            const id = next.*;
-            next.* += 1;
-            if (sh.mask[id] & sh.opts.db_mask == 0) continue;
-            const a = sh.off.u64At(id) - lo;
-            const b = sh.off.u64At(id + 1) - lo;
+        while (next_local.* < count) {
+            const i = next_local.*;
+            next_local.* += 1;
+            if (self.masks.items[i] & sh.opts.db_mask == 0) continue;
+            const a = self.starts.items[i];
+            const b = self.starts.items[i + 1];
             if (a == b) continue;
-            return .{ .seq = block[a..b], .id = @intCast(id) };
+            return .{ .seq = block[a..b], .id = @intCast(start + i) };
         }
         return null;
     }
 
     fn run(self: *Worker) void {
+        self.dctx = zstd.DCtx.init();
+        defer self.dctx.deinit();
         self.loop() catch |e| {
             self.err = e;
             self.shared.failed.store(true, .release);
@@ -191,36 +195,82 @@ const Worker = struct {
 
     fn loop(self: *Worker) !void {
         const sh = self.shared;
-        while (true) {
-            const start = sh.next.fetchAdd(sh.opts.chunk, .monotonic);
-            if (start >= sh.n) break;
-            const end = @min(sh.n, start + sh.opts.chunk);
-            const lo = sh.off.u64At(start);
-            const hi = sh.off.u64At(end);
-            const t0 = Io.Clock.awake.now(sh.io);
-            const block: []const u8 = switch (sh.opts.input_io) {
-                .mmap => sh.res[lo..hi],
-                .read => blk: {
-                    try self.buf.resize(self.gpa, hi - lo);
-                    try self.readSelected(start, end, lo);
-                    break :blk self.buf.items;
-                },
-            };
-            const t1 = Io.Clock.awake.now(sh.io);
-            for (start..end) |id| {
-                if (sh.mask[id] & sh.opts.db_mask == 0) continue;
-                const n = sh.off.u64At(id + 1) - sh.off.u64At(id);
-                if (n == 0) continue;
-                self.residues += n;
-                self.scored += 1;
+        const store = sh.store;
+        if (store.seq_codec == .raw) {
+            const n = store.n_unique;
+            while (true) {
+                const start = sh.next.fetchAdd(sh.opts.chunk, .monotonic);
+                if (start >= n) break;
+                const end = @min(n, start + sh.opts.chunk);
+                const count = end - start;
+                if (!store.hasSelected(start, end, sh.opts.db_mask)) {
+                    _ = sh.done_units.fetchAdd(count, .monotonic);
+                    continue;
+                }
+                const t0 = Io.Clock.awake.now(sh.io);
+                try self.starts.resize(self.gpa, count + 1);
+                try self.masks.resize(self.gpa, count);
+                const lo = store.fillRangeOffsets(start, end, self.starts.items, self.masks.items);
+                const raw_len = self.starts.items[count];
+                const block: []const u8 = switch (sh.opts.input_io) {
+                    .mmap => store.res_mmap.bytes[@intCast(lo)..@intCast(lo + raw_len)],
+                    .read => blk: {
+                        try self.buf.resize(self.gpa, raw_len);
+                        try self.readSelected(count, lo);
+                        break :blk self.buf.items;
+                    },
+                };
+                const t1 = Io.Clock.awake.now(sh.io);
+                for (0..count) |i| {
+                    if (self.masks.items[i] & sh.opts.db_mask == 0) continue;
+                    const len = self.starts.items[i + 1] - self.starts.items[i];
+                    if (len == 0) continue;
+                    self.residues += len;
+                    self.scored += 1;
+                }
+                for (sh.profiles, self.pass) |*p, *list| {
+                    try self.scoreBlock(p, list, block, start, count);
+                }
+                const t2 = Io.Clock.awake.now(sh.io);
+                self.io_ns += @intCast(t0.durationTo(t1).toNanoseconds());
+                self.compute_ns += @intCast(t1.durationTo(t2).toNanoseconds());
+                _ = sh.done_units.fetchAdd(count, .monotonic);
             }
-            for (sh.profiles, self.pass) |*p, *list| {
-                try self.scoreBlock(p, list, block, lo, start, end);
+        } else {
+            const n_chunks = store.chunkCount();
+            while (true) {
+                const ci = sh.next.fetchAdd(1, .monotonic);
+                if (ci >= n_chunks) break;
+                const c = store.chunkAt(ci);
+                const start: usize = c.id_start;
+                const count: usize = c.id_count;
+                const end = start + count;
+                if (!store.hasSelected(start, end, sh.opts.db_mask)) {
+                    _ = sh.done_units.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                const t0 = Io.Clock.awake.now(sh.io);
+                try self.starts.resize(self.gpa, count + 1);
+                try self.masks.resize(self.gpa, count);
+                _ = store.fillRangeOffsets(start, end, self.starts.items, self.masks.items);
+                try self.buf.resize(self.gpa, @intCast(c.raw_len));
+                try store.readChunk(ci, self.buf.items, &self.comp_buf, &self.exc_buf, &self.dctx, self.gpa);
+                const t1 = Io.Clock.awake.now(sh.io);
+                for (0..count) |i| {
+                    if (self.masks.items[i] & sh.opts.db_mask == 0) continue;
+                    const len = self.starts.items[i + 1] - self.starts.items[i];
+                    if (len == 0) continue;
+                    self.residues += len;
+                    self.scored += 1;
+                }
+                for (sh.profiles, self.pass) |*p, *list| {
+                    try self.scoreBlock(p, list, self.buf.items, start, count);
+                }
+                const t2 = Io.Clock.awake.now(sh.io);
+                self.io_ns += @intCast(t0.durationTo(t1).toNanoseconds());
+                self.compute_ns += @intCast(t1.durationTo(t2).toNanoseconds());
+                _ = sh.done_units.fetchAdd(1, .monotonic);
             }
-            const t2 = Io.Clock.awake.now(sh.io);
-            self.io_ns += @intCast(t0.durationTo(t1).toNanoseconds());
-            self.compute_ns += @intCast(t1.durationTo(t2).toNanoseconds());
-            _ = sh.done_seqs.fetchAdd(end - start, .monotonic);
         }
     }
 };
@@ -253,18 +303,10 @@ const MsvSummary = struct {
 pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void {
     if (opts.gpu and !has_metal) return error.GpuNotSupported;
     const cwd = Io.Dir.cwd();
-    var db = try cwd.openDir(io, opts.db_dir, .{});
-    defer db.close(io);
-    const off = try Mapped.open(io, db, "seq.off");
-    defer off.close();
-    const res: Mapped = if (opts.input_io == .mmap) try Mapped.open(io, db, "seq.res") else .{ .bytes = &.{} };
-    defer res.close();
-    const res_file = try db.openFile(io, "seq.res", .{});
-    defer res_file.close(io);
-    const mask = try Mapped.open(io, db, "seq.mask");
-    defer mask.close();
-    const n = mask.bytes.len;
-    if (off.bytes.len != (n + 1) * 8) return error.InconsistentDatabase;
+    var store = try store_mod.SeqStore.open(gpa, io, opts.db_dir, opts.input_io == .mmap);
+    defer store.close(gpa);
+    const n = store.n_unique;
+    const total_units = if (store.seq_codec == .raw) n else store.chunkCount();
 
     var hmms = try gpa.alloc(hmm_mod.Hmm, opts.hmm_paths.len);
     defer gpa.free(hmms);
@@ -284,7 +326,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
     };
 
     const n_threads = if (opts.threads > 0) opts.threads else try std.Thread.getCpuCount();
-    var shared: Shared = .{ .profiles = profiles, .io = io, .res = res.bytes, .res_file = res_file, .off = off, .mask = mask.bytes, .n = n, .opts = &opts };
+    var shared: Shared = .{ .profiles = profiles, .io = io, .store = &store, .total_units = total_units, .opts = &opts };
     const workers = try gpa.alloc(Worker, n_threads);
     defer gpa.free(workers);
     for (workers) |*w| {
@@ -295,10 +337,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         for (w.pass) |*l| l.deinit(gpa);
         gpa.free(w.pass);
         w.buf.deinit(gpa);
+        w.comp_buf.deinit(gpa);
+        w.exc_buf.deinit(gpa);
+        w.starts.deinit(gpa);
+        w.masks.deinit(gpa);
         gpa.free(w.scratch);
     };
 
-    try log.print("msv: {d} queries, {d} sequences, {d} threads, max_p={e}\n", .{ profiles.len, n, n_threads, opts.max_p });
+    try log.print("msv: {d} queries, {d} sequences ({t}/{t}), {d} threads, max_p={e}\n", .{ profiles.len, n, store.seq_order, store.seq_codec, n_threads, opts.max_p });
     try log.flush();
     const t0 = Io.Clock.awake.now(io);
     const threads = try gpa.alloc(std.Thread, n_threads);
@@ -320,13 +366,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
 
     // Progress until all chunks are claimed and finished.
     var last_report: usize = 0;
-    while (shared.done_seqs.load(.monotonic) < n and !shared.failed.load(.acquire)) {
+    const step = @max(1, total_units / 20);
+    while (shared.done_units.load(.monotonic) < total_units and !shared.failed.load(.acquire)) {
         try io.sleep(.fromMilliseconds(100), .awake);
-        const done = shared.done_seqs.load(.monotonic);
-        if (done - last_report >= n / 20 or done == n) {
+        const done = shared.done_units.load(.monotonic);
+        if (done - last_report >= step or done == total_units) {
             last_report = done;
             const s = secondsSince(io, t0);
-            try log.print("msv: {d:.1}% {d:.0} s\n", .{ 100 * @as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(n)), s });
+            try log.print("msv: {d:.1}% {d:.0} s\n", .{ 100 * @as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(@max(1, total_units))), s });
             try log.flush();
         }
     }
@@ -455,7 +502,7 @@ test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
     // Roundtrip dump check for db1.
     var dump_out: Io.Writer.Allocating = .init(gpa);
     defer dump_out.deinit();
-    const n_dumped = try dump_mod.dump(io, store, "db1", &dump_out.writer);
+    const n_dumped = try dump_mod.dump(gpa, io, store, "db1", &dump_out.writer);
     try std.testing.expectEqual(@as(u64, 2), n_dumped);
     try std.testing.expectEqualStrings(">hit1 desc\n" ++ query ++ "AAAA\n>decoy1\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n", dump_out.written());
 
@@ -528,5 +575,58 @@ test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
         const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
         defer gpa.free(gpu_pass);
         try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+    }
+
+    // Verify compact -> v1 (base20 + mask_len, and zstd + mask_len if libzstd present)
+    // preserves dump, extract, and CPU/GPU MSV pass sets identically.
+    if (zstd.hasCompressor()) {
+        const compact_mod = @import("compact.zig");
+        for ([_]struct { order: store_mod.SeqOrder, codec: store_mod.SeqCodec }{
+            .{ .order = .mask_len, .codec = .zstd },
+            .{ .order = .mask_len, .codec = .base20 },
+            .{ .order = .source, .codec = .zstd },
+        }) |cfg| {
+            const v1_dir = try std.fmt.allocPrint(gpa, "{s}/v1_{t}_{t}", .{ root, cfg.order, cfg.codec });
+            defer gpa.free(v1_dir);
+            try compact_mod.compact(gpa, io, .{
+                .src_dir = store,
+                .dst_dir = v1_dir,
+                .seq_order = cfg.order,
+                .seq_codec = cfg.codec,
+                .chunk_bytes = 64,
+                .hdr_block_recs = 1,
+                .threads = 2,
+            }, &discard.writer);
+
+            var v1_dump: Io.Writer.Allocating = .init(gpa);
+            defer v1_dump.deinit();
+            try std.testing.expectEqual(@as(u64, 2), try dump_mod.dump(gpa, io, v1_dir, "db1", &v1_dump.writer));
+            try std.testing.expectEqualStrings(">hit1 desc\n" ++ query ++ "AAAA\n>decoy1\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n", v1_dump.written());
+
+            const out_v1_cpu = try std.fmt.allocPrint(gpa, "{s}/out_cpu_{t}_{t}", .{ root, cfg.order, cfg.codec });
+            defer gpa.free(out_v1_cpu);
+            try run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_cpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .threads = 2 }, &discard.writer);
+            const v1_pass_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_v1_cpu});
+            defer gpa.free(v1_pass_path);
+            var v1_set = try dump_mod.loadPass(gpa, io, v1_pass_path, 3);
+            defer v1_set.deinit(gpa);
+            var v1_ext: Io.Writer.Allocating = .init(gpa);
+            defer v1_ext.deinit();
+            try std.testing.expectEqual(@as(u64, 1), try dump_mod.extract(gpa, io, v1_dir, "db2", &v1_set, 2, &v1_ext.writer));
+            try std.testing.expectEqualStrings(">shared\n" ++ query ++ "AAAA\n", v1_ext.written());
+
+            if (has_metal) {
+                const out_v1_gpu = try std.fmt.allocPrint(gpa, "{s}/out_gpu_{t}_{t}", .{ root, cfg.order, cfg.codec });
+                defer gpa.free(out_v1_gpu);
+                try run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer);
+                const v1_cpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_pass_path, gpa, .limited(1 << 20));
+                defer gpa.free(v1_cpu_p);
+                const v1_gpu_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_v1_gpu});
+                defer gpa.free(v1_gpu_path);
+                const v1_gpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_gpu_path, gpa, .limited(1 << 20));
+                defer gpa.free(v1_gpu_p);
+                try std.testing.expectEqualSlices(u8, v1_cpu_p, v1_gpu_p);
+            }
+        }
     }
 }

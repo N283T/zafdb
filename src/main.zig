@@ -4,9 +4,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const build_db = @import("build_db.zig");
+const compact = @import("compact.zig");
 const dump = @import("dump.zig");
 const meta = @import("meta.zig");
 const scan = @import("scan.zig");
+const store_mod = @import("store.zig");
 
 const usage =
     \\zafdb - merged binary protein databases for AF3 MSA searches
@@ -14,6 +16,7 @@ const usage =
     \\usage:
     \\  zafdb [--passive-io] COMMAND ...
     \\  zafdb build --out DIR [--capacity-log2 N] NAME=FASTA [NAME=FASTA ...]
+    \\  zafdb compact SRC_V0 DST_V1 [--seq-order mask_len|source] [--within-run mid|none] [--seq-codec zstd|base20] [--seq-level N] [--hdr-level N] [--chunk-bytes N] [--hdr-block-recs N] [--threads N]
     \\  zafdb info [--json] DIR
     \\  zafdb dump DIR NAME
     \\  zafdb msv --db DIR --out OUTDIR [--max-p P] [--threads N] [--dbs SPEC] [--input-io read|mmap] [--gpu] [--gpu-cpu-threads N] QUERY.hmm ...
@@ -30,6 +33,10 @@ const usage =
     \\  link to the shared sequence. See docs/format.md.
     \\  --capacity-log2 N  Hash table slots = 2^N, holds up to 0.75 * 2^N
     \\                     distinct sequences (default 31, about 24 GB of RAM)
+    \\
+    \\compact:
+    \\  Convert a v0 store into a searchable compressed v1 store (requires libzstd
+    \\  via $ZAFDB_LIBZSTD or standard library paths).
     \\
     \\info:
     \\  Show database summary from DIR/meta.json (or raw JSON with --json).
@@ -87,23 +94,22 @@ pub fn main(init: std.process.Init) !u8 {
     const cmd = argv[0];
     const rest = argv[1..];
     if (std.mem.eql(u8, cmd, "build")) return runBuild(gpa, io, rest, stderr);
+    if (std.mem.eql(u8, cmd, "compact")) return runCompact(gpa, io, rest, stderr);
     if (std.mem.eql(u8, cmd, "info")) return runInfo(gpa, io, rest, stderr);
     if (std.mem.eql(u8, cmd, "dump")) {
         if (rest.len != 2) return usageError(stderr, "dump takes DIR and NAME");
         var out_buf: [1 << 20]u8 = undefined;
         var out_writer = Io.File.stdout().writerStreaming(io, &out_buf);
-        _ = try dump.dump(io, rest[0], rest[1], &out_writer.interface);
+        _ = try dump.dump(gpa, io, rest[0], rest[1], &out_writer.interface);
         try out_writer.interface.flush();
         return 0;
     }
     if (std.mem.eql(u8, cmd, "extract")) {
         if (rest.len != 3) return usageError(stderr, "extract takes DIR, NAME and PASSFILE");
-        const n = blk: {
-            var dir = try Io.Dir.cwd().openDir(io, rest[0], .{});
-            defer dir.close(io);
-            const f = try dir.openFile(io, "seq.mask", .{});
-            defer f.close(io);
-            break :blk (try f.stat(io)).size;
+        const n: usize = blk: {
+            var parsed = try meta.load(gpa, io, rest[0]);
+            defer parsed.deinit();
+            break :blk @intCast(parsed.value.unique_sequences);
         };
         var set = try dump.loadPass(gpa, io, rest[2], n);
         defer set.deinit(gpa);
@@ -117,6 +123,55 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, cmd, "msv")) return runMsv(gpa, io, rest, stderr);
     return usageError(stderr, "unknown command");
+}
+
+fn runCompact(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
+    var opts: compact.Options = .{ .src_dir = "", .dst_dir = "" };
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.startsWith(u8, a, "--")) {
+            i += 1;
+            if (i == args.len) return usageError(stderr, "option needs a value");
+            const v = args[i];
+            if (std.mem.eql(u8, a, "--seq-order")) {
+                opts.seq_order = std.meta.stringToEnum(store_mod.SeqOrder, v) orelse return usageError(stderr, "--seq-order must be mask_len or source");
+            } else if (std.mem.eql(u8, a, "--within-run")) {
+                opts.within_run_sort = std.meta.stringToEnum(compact.WithinRunSort, v) orelse return usageError(stderr, "--within-run must be mid or none");
+            } else if (std.mem.eql(u8, a, "--seq-codec")) {
+                opts.seq_codec = std.meta.stringToEnum(store_mod.SeqCodec, v) orelse return usageError(stderr, "--seq-codec must be zstd or base20");
+                if (opts.seq_codec == .raw) return usageError(stderr, "--seq-codec must be zstd or base20");
+            } else if (std.mem.eql(u8, a, "--seq-level")) {
+                opts.seq_level = std.fmt.parseInt(i32, v, 10) catch return usageError(stderr, "bad --seq-level");
+            } else if (std.mem.eql(u8, a, "--hdr-level")) {
+                opts.hdr_level = std.fmt.parseInt(i32, v, 10) catch return usageError(stderr, "bad --hdr-level");
+            } else if (std.mem.eql(u8, a, "--chunk-bytes")) {
+                opts.chunk_bytes = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --chunk-bytes");
+            } else if (std.mem.eql(u8, a, "--hdr-block-recs")) {
+                opts.hdr_block_recs = std.fmt.parseInt(u32, v, 10) catch return usageError(stderr, "bad --hdr-block-recs");
+            } else if (std.mem.eql(u8, a, "--threads")) {
+                opts.threads = std.fmt.parseInt(usize, v, 10) catch return usageError(stderr, "bad --threads");
+            } else {
+                return usageError(stderr, "unknown compact option");
+            }
+        } else if (pos == 0) {
+            opts.src_dir = a;
+            pos += 1;
+        } else if (pos == 1) {
+            opts.dst_dir = a;
+            pos += 1;
+        } else {
+            return usageError(stderr, "compact takes SRC_V0 DST_V1");
+        }
+    }
+    if (pos != 2) return usageError(stderr, "compact takes SRC_V0 DST_V1");
+    compact.compact(gpa, io, opts, stderr) catch |err| {
+        try stderr.print("error: compact failed: {t}\n", .{err});
+        try stderr.flush();
+        return 1;
+    };
+    return 0;
 }
 
 fn runInfo(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !u8 {
@@ -276,6 +331,8 @@ test {
     _ = @import("seqtable.zig");
     _ = @import("hmm.zig");
     _ = @import("msv.zig");
+    _ = @import("codec.zig");
+    _ = @import("zstd.zig");
     _ = @import("meta.zig");
     _ = @import("scan.zig");
     if (builtin.os.tag == .macos) _ = @import("gpu_scan.zig");

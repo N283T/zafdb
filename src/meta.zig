@@ -3,29 +3,10 @@
 const std = @import("std");
 const Io = std.Io;
 
-pub const DbEntry = struct {
-    name: []const u8,
-    path: []const u8 = "",
-    bit: u8,
-    file_bytes: u64 = 0,
-    records: u64 = 0,
-    distinct_sequences: u64 = 0,
-    residues: u64 = 0,
-    max_length: u32 = 0,
-    new_unique: u64 = 0,
-    shared_with_earlier: u64 = 0,
-    duplicate_within: u64 = 0,
-};
+const store_mod = @import("store.zig");
 
-pub const StoreMeta = struct {
-    format: []const u8 = "zafdb",
-    version: u32 = 0,
-    unique_sequences: u64 = 0,
-    unique_residues: u64 = 0,
-    scanned_residues_separate: u64 = 0,
-    build_seconds: f64 = 0,
-    databases: []const DbEntry = &.{},
-};
+pub const DbEntry = store_mod.DbEntry;
+pub const StoreMeta = store_mod.StoreMeta;
 
 pub fn load(gpa: std.mem.Allocator, io: Io, db_dir: []const u8) !std.json.Parsed(StoreMeta) {
     var dir = try Io.Dir.cwd().openDir(io, db_dir, .{});
@@ -83,12 +64,15 @@ pub fn printInfo(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, raw_json: b
         0.0;
     try out.print(
         "zafdb v{d}: {s}\n" ++
+            "layout:           seq_order={t}  seq_codec={t}\n" ++
             "unique sequences: {d}\n" ++
             "unique residues:  {d} ({d:.2} G; separate sum {d:.2} G, -{d:.1}%)\n" ++
             "databases ({d}):\n",
         .{
             m.version,
             db_dir,
+            m.seq_order,
+            m.seq_codec,
             m.unique_sequences,
             m.unique_residues,
             @as(f64, @floatFromInt(m.unique_residues)) / 1e9,
@@ -99,7 +83,7 @@ pub fn printInfo(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, raw_json: b
     );
     for (m.databases) |db| {
         try out.print(
-            "  {s:<12} bit=0x{x:0>2}  records={d:<11} distinct={d:<11} residues={d:.2}G  max_len={d}\n",
+            "  {s:<12} bit=0x{x:0>2}  records={d:<11} distinct={d:<11} residues={d:.2}G  max_len={d}  hdr={t}\n",
             .{
                 db.name,
                 db.bit,
@@ -107,6 +91,7 @@ pub fn printInfo(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, raw_json: b
                 db.distinct_sequences,
                 @as(f64, @floatFromInt(db.residues)) / 1e9,
                 db.max_length,
+                db.hdr_codec,
             },
         );
     }

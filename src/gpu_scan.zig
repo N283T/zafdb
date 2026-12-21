@@ -15,6 +15,8 @@ const std = @import("std");
 const Io = std.Io;
 const metal = @import("metal.zig");
 const msv = @import("msv.zig");
+const store_mod = @import("store.zig");
+const zstd = @import("zstd.zig");
 const Mapped = @import("mapped.zig").Mapped;
 
 const n_codes = 29;
@@ -113,14 +115,13 @@ pub fn scan(
     gpa: std.mem.Allocator,
     io: Io,
     profiles: []const msv.Profile,
-    res_file: Io.File,
-    off: Mapped,
-    mask: []const u8,
+    store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
     pass: []std.ArrayList(u32),
-    /// Shared with CPU workers: the next unclaimed id, and the count of ids
-    /// finished.
+    /// Shared with CPU workers: for v0 raw stores, next unclaimed sequence id
+    /// and finished sequence count; for v1 compressed stores, next chunk index
+    /// and finished chunk count.
     next: *std.atomic.Value(usize),
     done: *std.atomic.Value(usize),
     log: *Io.Writer,
@@ -146,58 +147,93 @@ pub fn scan(
         built += 1;
     }
 
+    // For v1 stores, max chunk id count can exceed `chunk_ids` if configured large;
+    // size Metal buffers accordingly.
+    var max_chunk_ids: usize = chunk_ids;
+    if (store.seq_codec != .raw) {
+        const n_chunks = store.chunkCount();
+        for (0..n_chunks) |ci| max_chunk_ids = @max(max_chunk_ids, store.chunkAt(ci).id_count);
+    }
+
     var st: State = .{
         .gpa = gpa,
         .io = io,
         .dev = &dev,
         .queries = queries,
-        .off = off,
-        .mask = mask,
+        .store = store,
         .db_mask = db_mask,
         .max_p = max_p,
         .pass = pass,
         .log = log,
-        .starts = try dev.buffer((chunk_ids + 1) * 4),
-        .out = try dev.buffer(chunk_ids * 2),
+        .starts = try dev.buffer((max_chunk_ids + 1) * 4),
+        .out = try dev.buffer(max_chunk_ids * 2),
         .counter = try dev.buffer(max_dispatches * 4),
-        .out_long = try dev.buffer(chunk_ids * 2),
+        .out_long = try dev.buffer(max_chunk_ids * 2),
         .counter_long = try dev.buffer(max_dispatches * 4),
-        .sel = try dev.buffer(chunk_ids * 4),
+        .sel = try dev.buffer(max_chunk_ids * 4),
     };
     defer st.deinit();
+    st.masks_tmp = try gpa.alloc(u8, max_chunk_ids);
+    defer gpa.free(st.masks_tmp);
 
-    // Double buffering: a helper thread reads the next chunk while the GPU
-    // scores the current one.
-    const n = mask.len;
+    // Double buffering: a helper thread reads (and decompresses for v1) the
+    // next chunk while the GPU scores the current one.
     var bufs: [2][]align(std.heap.page_size_min) u8 = .{ &.{}, &.{} };
     defer for (bufs) |b| if (b.len > 0) std.heap.page_allocator.free(b);
-    var cur = claimNonEmpty(next, done, n, mask, db_mask, off) orelse return st.result;
+    var comp_bufs: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&comp_bufs) |*b| b.deinit(gpa);
+    var exc_bufs: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&exc_bufs) |*b| b.deinit(gpa);
+    var dctxs: [2]zstd.DCtx = .{ zstd.DCtx.init(), zstd.DCtx.init() };
+    defer for (&dctxs) |*d| d.deinit();
+
+    var cur = claimNonEmpty(next, done, store, db_mask) orelse return st.result;
     {
         const t0 = Io.Clock.awake.now(io);
-        try ensure(&bufs[0], cur.bytes(off));
-        var r: Reader = .{ .io = io, .file = res_file, .off = off, .mask = mask, .db_mask = db_mask, .range = cur, .buf = bufs[0] };
+        try ensure(&bufs[0], cur.bytes);
+        var r: Reader = .{
+            .gpa = gpa,
+            .io = io,
+            .store = store,
+            .db_mask = db_mask,
+            .job = cur,
+            .buf = bufs[0],
+            .comp_buf = &comp_bufs[0],
+            .exc_buf = &exc_bufs[0],
+            .dctx = &dctxs[0],
+        };
         r.run();
         if (r.err) |e| return e;
         st.result.read_seconds += secondsBetween(t0, Io.Clock.awake.now(io));
     }
     var idx: usize = 0;
     while (true) {
-        const nxt = claimNonEmpty(next, done, n, mask, db_mask, off);
+        const nxt = claimNonEmpty(next, done, store, db_mask);
         var reader: Reader = undefined;
         var thread: ?std.Thread = null;
-        if (nxt) |r| {
-            try ensure(&bufs[idx ^ 1], r.bytes(off));
-            reader = .{ .io = io, .file = res_file, .off = off, .mask = mask, .db_mask = db_mask, .range = r, .buf = bufs[idx ^ 1] };
+        if (nxt) |nj| {
+            try ensure(&bufs[idx ^ 1], nj.bytes);
+            reader = .{
+                .gpa = gpa,
+                .io = io,
+                .store = store,
+                .db_mask = db_mask,
+                .job = nj,
+                .buf = bufs[idx ^ 1],
+                .comp_buf = &comp_bufs[idx ^ 1],
+                .exc_buf = &exc_bufs[idx ^ 1],
+                .dctx = &dctxs[idx ^ 1],
+            };
             thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
         }
         try st.process(cur, bufs[idx]);
-        _ = done.fetchAdd(cur.end - cur.start, .monotonic);
+        _ = done.fetchAdd(cur.done_units, .monotonic);
         if (thread) |t| {
             const w0 = Io.Clock.awake.now(io);
             t.join();
             st.result.read_wait_seconds += secondsBetween(w0, Io.Clock.awake.now(io));
             if (reader.err) |e| {
-                try log.print("msv: GPU read of ids {d}..{d} failed: {t}\n", .{ reader.range.start, reader.range.end, e });
+                try log.print("msv: GPU read of ids {d}..{d} failed: {t}\n", .{ reader.job.start, reader.job.end, e });
                 return e;
             }
         }
@@ -215,37 +251,44 @@ const max_attempts = 5;
 /// window server watchdog while avoiding submission overhead on fast GPUs.
 const cells_per_dispatch: u64 = 4_000_000_000;
 
-const Range = struct {
+const Job = struct {
     start: usize,
     end: usize,
-
-    fn bytes(self: Range, off: Mapped) u64 {
-        return off.u64At(self.end) - off.u64At(self.start);
-    }
+    bytes: u64,
+    chunk_idx: ?usize,
+    done_units: usize,
 };
-
-fn claim(next: *std.atomic.Value(usize), n: usize) ?Range {
-    const start = next.fetchAdd(chunk_ids, .monotonic);
-    if (start >= n) return null;
-    return .{ .start = start, .end = @min(n, start + chunk_ids) };
-}
-
-fn hasSelected(mask: []const u8, db_mask: u8, off: Mapped, r: Range) bool {
-    if (db_mask == 0) return false;
-    for (r.start..r.end) |id| {
-        if (mask[id] & db_mask != 0 and off.u64At(id + 1) > off.u64At(id)) return true;
-    }
-    return false;
-}
 
 /// Claim chunks until one contains at least one selected non-empty sequence;
 /// immediately mark empty chunks as done without allocating or wrapping buffers.
-fn claimNonEmpty(next: *std.atomic.Value(usize), done: *std.atomic.Value(usize), n: usize, mask: []const u8, db_mask: u8, off: Mapped) ?Range {
-    while (claim(next, n)) |r| {
-        if (hasSelected(mask, db_mask, off, r)) return r;
-        _ = done.fetchAdd(r.end - r.start, .monotonic);
+fn claimNonEmpty(next: *std.atomic.Value(usize), done: *std.atomic.Value(usize), store: *const store_mod.SeqStore, db_mask: u8) ?Job {
+    if (store.seq_codec == .raw) {
+        const n = store.n_unique;
+        while (true) {
+            const start = next.fetchAdd(chunk_ids, .monotonic);
+            if (start >= n) return null;
+            const end = @min(n, start + chunk_ids);
+            if (store.hasSelected(start, end, db_mask)) {
+                const lo = store.seqInfo(start).start;
+                const hi = if (end == n) store.seqInfo(end - 1).end else store.seqInfo(end).start;
+                return .{ .start = start, .end = end, .bytes = hi - lo, .chunk_idx = null, .done_units = end - start };
+            }
+            _ = done.fetchAdd(end - start, .monotonic);
+        }
+    } else {
+        const n_chunks = store.chunkCount();
+        while (true) {
+            const ci = next.fetchAdd(1, .monotonic);
+            if (ci >= n_chunks) return null;
+            const c = store.chunkAt(ci);
+            const start: usize = c.id_start;
+            const end: usize = start + c.id_count;
+            if (store.hasSelected(start, end, db_mask)) {
+                return .{ .start = start, .end = end, .bytes = c.raw_len, .chunk_idx = ci, .done_units = 1 };
+            }
+            _ = done.fetchAdd(1, .monotonic);
+        }
     }
-    return null;
 }
 
 fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64) !void {
@@ -258,19 +301,27 @@ fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64) !void {
 }
 
 const Reader = struct {
+    gpa: std.mem.Allocator,
     io: Io,
-    file: Io.File,
-    off: Mapped,
-    mask: []const u8,
+    store: *const store_mod.SeqStore,
     db_mask: u8,
-    range: Range,
+    job: Job,
     buf: []u8,
+    comp_buf: *std.ArrayList(u8),
+    exc_buf: *std.ArrayList(u8),
+    dctx: *zstd.DCtx,
     err: ?anyerror = null,
 
     fn run(self: *Reader) void {
-        readSelected(self.io, self.file, self.off, self.mask, self.db_mask, self.range.start, self.range.end, self.off.u64At(self.range.start), self.buf) catch |e| {
-            self.err = e;
-        };
+        if (self.job.chunk_idx) |ci| {
+            self.store.readChunk(ci, self.buf[0..@intCast(self.job.bytes)], self.comp_buf, self.exc_buf, self.dctx, self.gpa) catch |e| {
+                self.err = e;
+            };
+        } else {
+            readSelected(self.io, self.store, self.db_mask, self.job.start, self.job.end, self.buf) catch |e| {
+                self.err = e;
+            };
+        }
     }
 };
 
@@ -279,8 +330,7 @@ const State = struct {
     io: Io,
     dev: *const metal.Device,
     queries: []GpuQuery,
-    off: Mapped,
-    mask: []const u8,
+    store: *const store_mod.SeqStore,
     db_mask: u8,
     max_p: f64,
     pass: []std.ArrayList(u32),
@@ -295,6 +345,7 @@ const State = struct {
     counter_long: metal.Buffer,
     /// Chunk-local indices of the targets to score.
     sel: metal.Buffer,
+    masks_tmp: []u8 = &.{},
     tjb_buf: ?metal.Buffer = null,
     tjb_len: usize = 0,
     result: Result = .{},
@@ -309,27 +360,26 @@ const State = struct {
         if (self.tjb_buf) |*t| t.deinit();
     }
 
-    /// Score chunk `r`, whose residues are in `buf`, against every query.
-    fn process(self: *State, r: Range, buf: []align(std.heap.page_size_min) u8) !void {
+    /// Score chunk `job`, whose residues are in `buf`, against every query.
+    fn process(self: *State, job: Job, buf: []align(std.heap.page_size_min) u8) !void {
         const io = self.io;
-        const start = r.start;
-        const end = r.end;
+        const start = job.start;
+        const end = job.end;
         const count = end - start;
-        const lo = self.off.u64At(start);
         var res = try self.dev.wrap(buf);
         defer res.deinit();
 
         // Only selected, non-empty targets are scored; unselected residues
-        // were not read.
+        // were not read (for v0).
         const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
         const sel: [*]u32 = @ptrCast(@alignCast(self.sel.contents()));
+        _ = self.store.fillRangeOffsets(start, end, st[0 .. count + 1], self.masks_tmp[0..count]);
         // Long targets first (see `long_target`), then the rest.
         var n_sel: usize = 0;
         var max_len: usize = 0;
-        for (start..end + 1) |id| st[id - start] = @intCast(self.off.u64At(id) - lo);
         for (0..count) |i| {
             const len = st[i + 1] - st[i];
-            if (len <= long_target or self.mask[start + i] & self.db_mask == 0) continue;
+            if (len <= long_target or self.masks_tmp[i] & self.db_mask == 0) continue;
             sel[n_sel] = @intCast(i);
             n_sel += 1;
             max_len = @max(max_len, len);
@@ -337,7 +387,7 @@ const State = struct {
         const n_long = n_sel;
         for (0..count) |i| {
             const len = st[i + 1] - st[i];
-            if (len == 0 or len > long_target or self.mask[start + i] & self.db_mask == 0) continue;
+            if (len == 0 or len > long_target or self.masks_tmp[i] & self.db_mask == 0) continue;
             sel[n_sel] = @intCast(i);
             n_sel += 1;
             max_len = @max(max_len, len);
@@ -426,14 +476,17 @@ const State = struct {
     }
 };
 
-fn readSelected(io: Io, file: Io.File, off: Mapped, mask: []const u8, db_mask: u8, start: usize, end: usize, lo: u64, buf: []u8) !void {
+fn readSelected(io: Io, store: *const store_mod.SeqStore, db_mask: u8, start: usize, end: usize, buf: []u8) !void {
+    const file = store.res_file.?;
+    const lo = store.seqInfo(start).start;
     const max_gap = 1 << 20;
     var run_a: ?u64 = null;
     var run_b: u64 = 0;
     for (start..end) |id| {
-        if (mask[id] & db_mask == 0) continue;
-        const a = off.u64At(id);
-        const b = off.u64At(id + 1);
+        const info = store.seqInfo(id);
+        if (info.mask & db_mask == 0) continue;
+        const a = info.start;
+        const b = info.end;
         if (run_a != null and a <= run_b + max_gap) {
             run_b = b;
             continue;
