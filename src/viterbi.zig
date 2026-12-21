@@ -64,6 +64,23 @@ inline fn storeV(p: [*]i16, v: V) void {
     @as(*align(1) V, @ptrCast(p)).* = v;
 }
 
+/// Signed 16-bit saturating addition that treats `neg_inf` (-32768) as an
+/// absorbing element on both sides. Raw `a +| b` violates absorption when the
+/// other operand is positive (e.g. `30000 +| (-32768) = -2768`).
+pub inline fn addInf(a: i16, b: i16) i16 {
+    if (a == neg_inf or b == neg_inf) return neg_inf;
+    const s: i32 = @as(i32, a) + @as(i32, b);
+    if (s >= 32767) return 32767;
+    if (s <= neg_inf) return neg_inf;
+    return @intCast(s);
+}
+
+inline fn addDdV(comptime safe: bool, a: V, b: V) V {
+    if (!safe) return a +| b;
+    const neg_v: V = @splat(neg_inf);
+    return @select(i16, b == neg_v, neg_v, a +| b);
+}
+
 fn wordify(sc: f32) i16 {
     if (std.math.isNan(sc)) return neg_inf;
     if (std.math.isInf(sc)) return if (sc > 0) 32767 else neg_inf;
@@ -112,6 +129,7 @@ pub const VitProfile = struct {
     tdd_s1: []i16,
     tdd_s2: []i16,
     tdd_s4: []i16,
+    has_forbidden_dd: bool,
 
     pub fn init(gpa: std.mem.Allocator, hmm: *const Hmm) !VitProfile {
         if (hmm.alphabet_kind != .rna) return error.UnsupportedAlphabet;
@@ -215,10 +233,20 @@ pub const VitProfile = struct {
         while (b < mp) : (b += lanes) {
             for (0..lanes) |r| {
                 const k = b + r;
-                tdd_carry[k] = if (r == 0) tdd_shifted[k] else tdd_carry[k - 1] +| tdd_shifted[k];
+                tdd_carry[k] = if (r == 0) tdd_shifted[k] else addInf(tdd_carry[k - 1], tdd_shifted[k]);
                 tdd_s1[k] = if (r >= 1) tdd_shifted[k] else neg_inf;
-                tdd_s2[k] = if (r >= 2) tdd_shifted[k - 1] +| tdd_shifted[k] else neg_inf;
-                tdd_s4[k] = if (r >= 4) tdd_s2[k - 2] +| tdd_s2[k] else neg_inf;
+                tdd_s2[k] = if (r >= 2) addInf(tdd_shifted[k - 1], tdd_shifted[k]) else neg_inf;
+                tdd_s4[k] = if (r >= 4) addInf(tdd_s2[k - 2], tdd_s2[k]) else neg_inf;
+            }
+        }
+
+        var has_forbidden_dd = false;
+        if (m > 2) {
+            for (2..m) |k| {
+                if (tdd_shifted[k] == neg_inf) {
+                    has_forbidden_dd = true;
+                    break;
+                }
             }
         }
 
@@ -243,6 +271,7 @@ pub const VitProfile = struct {
             .tdd_s1 = tdd_s1,
             .tdd_s2 = tdd_s2,
             .tdd_s4 = tdd_s4,
+            .has_forbidden_dd = has_forbidden_dd,
         };
     }
 
@@ -265,6 +294,11 @@ pub const VitProfile = struct {
     /// Number of `i16` elements required in `scratch` for `passWindow`.
     pub fn scratchShorts(self: *const VitProfile) usize {
         return 6 * self.mp;
+    }
+
+    /// Number of `i16` elements required in `scratch` for `evalWindowsBatch`.
+    pub fn batchScratchShorts(self: *const VitProfile) usize {
+        return vit_slots * self.scratchShorts();
     }
 
     pub fn thresholdForLen(self: *const VitProfile, w_len: usize, vit_p: f64) i16 {
@@ -291,6 +325,7 @@ pub const VitProfile = struct {
         vit_p: f64,
         scratch: []i16,
         comptime scalar_dd: bool,
+        comptime safe_dd: bool,
     ) bool {
         const w_len = win_end - win_start;
         if (w_len == 0) return false;
@@ -363,10 +398,10 @@ pub const VitProfile = struct {
                 var dv = md_prev_block +| loadV(self.tmd_shifted[k..].ptr);
                 if (!scalar_dd) {
                     // Fused 8-lane Hillis-Steele prefix-max D->D propagation.
-                    dv = @max(dv, @as(V, @splat(d_block_carry)) +| loadV(self.tdd_carry[k..].ptr));
-                    dv = @max(dv, @shuffle(i16, neg_v, dv, s1_mask) +| loadV(self.tdd_s1[k..].ptr));
-                    dv = @max(dv, @shuffle(i16, neg_v, dv, s2_mask) +| loadV(self.tdd_s2[k..].ptr));
-                    dv = @max(dv, @shuffle(i16, neg_v, dv, s4_mask) +| loadV(self.tdd_s4[k..].ptr));
+                    dv = @max(dv, addDdV(safe_dd, @as(V, @splat(d_block_carry)), loadV(self.tdd_carry[k..].ptr)));
+                    dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s1_mask), loadV(self.tdd_s1[k..].ptr)));
+                    dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s2_mask), loadV(self.tdd_s2[k..].ptr)));
+                    dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s4_mask), loadV(self.tdd_s4[k..].ptr)));
                     d_block_carry = dv[lanes - 1];
                 }
                 storeV(d_cur[k..].ptr, dv);
@@ -380,7 +415,7 @@ pub const VitProfile = struct {
 
             if (scalar_dd and self.m > 2) {
                 for (2..self.m) |kk| {
-                    d_cur[kk] = @max(d_cur[kk], d_cur[kk - 1] +| self.tdd_shifted[kk]);
+                    d_cur[kk] = @max(d_cur[kk], addInf(d_cur[kk - 1], self.tdd_shifted[kk]));
                 }
             }
 
@@ -406,8 +441,232 @@ pub const VitProfile = struct {
         vit_p: f64,
         scratch: []i16,
     ) bool {
-        return self.passWindowImpl(seq, rev, win_start, win_end, vit_p, scratch, false);
+        if (self.has_forbidden_dd) {
+            return self.passWindowImpl(seq, rev, win_start, win_end, vit_p, scratch, false, true);
+        }
+        return self.passWindowImpl(seq, rev, win_start, win_end, vit_p, scratch, false, false);
     }
+
+    inline fn initSlot(self: *const VitProfile, sl: *VitSlot, win: VitWindow, vit_p: f64) void {
+        const w_len = win.end - win.start;
+        const loc_len = @min(w_len, self.max_length);
+        const l: f32 = @floatFromInt(loc_len);
+        const xw_e_loop = wordify(@floatCast(-std.math.ln2));
+        const xw_move = wordify(@log(3.0 / (l + 3.0)));
+        @memset(sl.m_prev, neg_inf);
+        @memset(sl.i_prev, neg_inf);
+        @memset(sl.d_prev, neg_inf);
+        sl.seq = win.seq;
+        sl.rev = win.rev;
+        sl.pos = win.start;
+        sl.win_end = win.end;
+        sl.xJ = neg_inf;
+        sl.xB = base_w +| xw_move;
+        sl.xw_e_loop = xw_e_loop;
+        sl.xw_move = xw_move;
+        sl.sc_thresh = self.thresholdForLen(w_len, vit_p);
+        sl.tag = win.tag;
+        sl.hit = false;
+    }
+
+    inline fn stepSlot(self: *const VitProfile, sl: *VitSlot, comptime safe_dd: bool) void {
+        const mp = self.mp;
+        const seq_len = sl.seq.len;
+        const pos = sl.pos;
+        const x: u8 = if (sl.rev)
+            alphabet.rna_complement[sl.seq[seq_len - 1 - pos]]
+        else
+            sl.seq[pos];
+        const rsc_row = self.rsc[@as(usize, x) * mp ..][0..mp];
+        const xbv: V = @splat(sl.xB);
+        const neg_v: V = @splat(neg_inf);
+        var xev: V = neg_v;
+        var m_carry: V = neg_v;
+        var i_carry: V = neg_v;
+        var d_carry: V = neg_v;
+        var md_carry: V = neg_v;
+        var d_block_carry: i16 = neg_inf;
+
+        var k: usize = 0;
+        while (k < mp) : (k += lanes) {
+            const mpv = loadV(sl.m_prev[k..].ptr);
+            const ipv = loadV(sl.i_prev[k..].ptr);
+            const dpv = loadV(sl.d_prev[k..].ptr);
+
+            const m_diag = @shuffle(i16, m_carry, mpv, shift_mask);
+            const i_diag = @shuffle(i16, i_carry, ipv, shift_mask);
+            const d_diag = @shuffle(i16, d_carry, dpv, shift_mask);
+            m_carry = mpv;
+            i_carry = ipv;
+            d_carry = dpv;
+
+            var sv = xbv +| loadV(self.tbm[k..].ptr);
+            sv = @max(sv, m_diag +| loadV(self.tmm[k..].ptr));
+            sv = @max(sv, i_diag +| loadV(self.tim[k..].ptr));
+            sv = @max(sv, d_diag +| loadV(self.tdm[k..].ptr));
+            sv = sv +| loadV(rsc_row[k..].ptr);
+            xev = @max(xev, sv);
+            storeV(sl.m_cur[k..].ptr, sv);
+
+            const iv = @max(mpv +| loadV(self.tmi[k..].ptr), ipv +| loadV(self.tii[k..].ptr));
+            storeV(sl.i_cur[k..].ptr, iv);
+
+            const md_prev_block = @shuffle(i16, md_carry, sv, shift_mask);
+            md_carry = sv;
+            var dv = md_prev_block +| loadV(self.tmd_shifted[k..].ptr);
+            dv = @max(dv, addDdV(safe_dd, @as(V, @splat(d_block_carry)), loadV(self.tdd_carry[k..].ptr)));
+            dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s1_mask), loadV(self.tdd_s1[k..].ptr)));
+            dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s2_mask), loadV(self.tdd_s2[k..].ptr)));
+            dv = @max(dv, addDdV(safe_dd, @shuffle(i16, neg_v, dv, s4_mask), loadV(self.tdd_s4[k..].ptr)));
+            d_block_carry = dv[lanes - 1];
+            storeV(sl.d_cur[k..].ptr, dv);
+        }
+
+        const xE = @reduce(.Max, xev);
+        if (xE >= sl.sc_thresh) {
+            sl.hit = true;
+            sl.pos = sl.win_end;
+            return;
+        }
+        sl.xJ = @max(sl.xJ, xE +| sl.xw_e_loop);
+        sl.xB = @max(sl.xJ +| sl.xw_move, base_w +| sl.xw_move);
+
+        const tm = sl.m_prev;
+        sl.m_prev = sl.m_cur;
+        sl.m_cur = tm;
+        const ti = sl.i_prev;
+        sl.i_prev = sl.i_cur;
+        sl.i_cur = ti;
+        const td = sl.d_prev;
+        sl.d_prev = sl.d_cur;
+        sl.d_cur = td;
+        sl.pos = pos + 1;
+    }
+
+    /// Evaluate a batch of Viterbi windows with `vit_slots` (4) interleaved
+    /// slots to hide memory/dependency latency. Sets `hits[win.tag] = true` on
+    /// passing windows and skips windows whose `tag` is already marked true.
+    pub fn evalWindowsBatch(
+        self: *const VitProfile,
+        windows: []const VitWindow,
+        vit_p: f64,
+        batch_scratch: []i16,
+        hits: []bool,
+    ) void {
+        if (windows.len == 0) return;
+        if (self.has_forbidden_dd) {
+            self.evalWindowsBatchImpl(windows, vit_p, batch_scratch, hits, true);
+        } else {
+            self.evalWindowsBatchImpl(windows, vit_p, batch_scratch, hits, false);
+        }
+    }
+
+    fn evalWindowsBatchImpl(
+        self: *const VitProfile,
+        windows: []const VitWindow,
+        vit_p: f64,
+        batch_scratch: []i16,
+        hits: []bool,
+        comptime safe_dd: bool,
+    ) void {
+        const mp = self.mp;
+        const stride = self.scratchShorts();
+        var slots: [vit_slots]VitSlot = undefined;
+        for (&slots, 0..) |*sl, i| {
+            const s = batch_scratch[i * stride ..][0..stride];
+            sl.* = .{
+                .seq = &.{},
+                .rev = false,
+                .pos = 0,
+                .win_end = 0,
+                .m_prev = s[0..mp],
+                .m_cur = s[mp .. 2 * mp],
+                .i_prev = s[2 * mp .. 3 * mp],
+                .i_cur = s[3 * mp .. 4 * mp],
+                .d_prev = s[4 * mp .. 5 * mp],
+                .d_cur = s[5 * mp .. 6 * mp],
+                .xJ = neg_inf,
+                .xB = neg_inf,
+                .xw_e_loop = 0,
+                .xw_move = 0,
+                .sc_thresh = 0,
+                .tag = 0,
+                .hit = false,
+            };
+        }
+        var active: [vit_slots]bool = @splat(false);
+        var next_idx: usize = 0;
+        var live: usize = 0;
+        for (&slots, &active) |*sl, *a| {
+            while (next_idx < windows.len) {
+                const win = windows[next_idx];
+                next_idx += 1;
+                if (hits[win.tag] or win.start >= win.end) continue;
+                self.initSlot(sl, win, vit_p);
+                a.* = true;
+                live += 1;
+                break;
+            }
+        }
+        while (live > 0) {
+            inline for (0..vit_slots) |si| {
+                if (active[si]) {
+                    const sl = &slots[si];
+                    if (hits[sl.tag]) {
+                        sl.pos = sl.win_end;
+                    } else {
+                        self.stepSlot(sl, safe_dd);
+                        if (sl.hit) hits[sl.tag] = true;
+                    }
+                    if (sl.pos >= sl.win_end) {
+                        var refilled = false;
+                        while (next_idx < windows.len) {
+                            const win = windows[next_idx];
+                            next_idx += 1;
+                            if (hits[win.tag] or win.start >= win.end) continue;
+                            self.initSlot(sl, win, vit_p);
+                            refilled = true;
+                            break;
+                        }
+                        if (!refilled) {
+                            active[si] = false;
+                            live -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+pub const vit_slots = 4;
+
+pub const VitWindow = struct {
+    seq: []const u8,
+    start: u32,
+    end: u32,
+    tag: u32,
+    rev: bool,
+};
+
+const VitSlot = struct {
+    seq: []const u8,
+    rev: bool,
+    pos: usize,
+    win_end: usize,
+    m_prev: []i16,
+    m_cur: []i16,
+    i_prev: []i16,
+    i_cur: []i16,
+    d_prev: []i16,
+    d_cur: []i16,
+    xJ: i16,
+    xB: i16,
+    xw_e_loop: i16,
+    xw_move: i16,
+    sc_thresh: i16,
+    tag: u32,
+    hit: bool,
 };
 
 const ssv_shift_mask = blk: {
@@ -416,6 +675,15 @@ const ssv_shift_mask = blk: {
     for (1..msv.lanes) |i| sm[i] = ~@as(i32, @intCast(i - 1));
     break :blk sm;
 };
+
+/// True when a Stage-1 hit at `start_hint` covers the entire target `[0, seq_len)`
+/// so Stage 2 can skip SSV re-scanning and run Viterbi directly on `[0, seq_len)`.
+pub fn isSingleWindow(p: *const msv.Profile, seq_len: usize, start_hint: usize) bool {
+    const pad_left = p.max_length;
+    const pad_right = @max(p.m, p.max_length / 2);
+    return seq_len <= @min(pad_left, pad_right) + 1 or
+        (start_hint <= pad_left and start_hint + pad_right + 1 >= seq_len);
+}
 
 /// Re-scan a Stage-1-hitting strand deterministically starting from
 /// `start_hint - (M - 1)`, merge asymmetrically padded SSV hit windows
@@ -509,6 +777,94 @@ pub fn passSsvWindows(
     return false;
 }
 
+/// Collect merged asymmetrically padded SSV hit windows for a Stage-1-hitting
+/// strand into `out`, starting from `start_hint - (M - 1)`. Produces the exact
+/// same window sequence that `passSsvWindows` evaluates.
+pub fn collectSsvWindows(
+    gpa: std.mem.Allocator,
+    p: *const msv.Profile,
+    seq: []const u8,
+    rev: bool,
+    tag: u32,
+    ssv_thresh: u8,
+    ssv_scratch: []u8,
+    start_hint: usize,
+    out: *std.ArrayList(VitWindow),
+) !void {
+    const seq_len = seq.len;
+    if (seq_len == 0) return;
+    const pad_left = p.max_length;
+    const pad_right = @max(p.m, p.max_length / 2);
+    if (seq_len <= @min(pad_left, pad_right) + 1 or
+        (start_hint <= pad_left and start_hint + pad_right + 1 >= seq_len))
+    {
+        try out.append(gpa, .{ .seq = seq, .start = 0, .end = @intCast(seq_len), .tag = tag, .rev = rev });
+        return;
+    }
+
+    const mp = p.mp;
+    const overlap = if (p.m > 1) p.m - 1 else 0;
+    const scan_from = start_hint -| overlap;
+
+    var prev = ssv_scratch[0..mp];
+    var cur = ssv_scratch[mp .. 2 * mp];
+    @memset(prev, 0);
+
+    const xb = p.ssvXb();
+    const xbv: @Vector(msv.lanes, u8) = @splat(xb);
+    const biasv: @Vector(msv.lanes, u8) = @splat(p.bias);
+
+    var has_win = false;
+    var win_start: usize = 0;
+    var win_end: usize = 0;
+
+    var pos = scan_from;
+    while (pos < seq_len) : (pos += 1) {
+        const x: u8 = if (rev)
+            alphabet.rna_complement[seq[seq_len - 1 - pos]]
+        else
+            seq[pos];
+        const cost = p.costs[@as(usize, x) * mp ..][0..mp];
+        var xev: @Vector(msv.lanes, u8) = @splat(0);
+        var carry: @Vector(msv.lanes, u8) = @splat(0);
+        var k: usize = 0;
+        while (k < mp) : (k += msv.lanes) {
+            const pv = @as(*align(1) const @Vector(msv.lanes, u8), @ptrCast(prev[k..].ptr)).*;
+            const diag = @shuffle(u8, carry, pv, ssv_shift_mask);
+            carry = pv;
+            const cv = @as(*align(1) const @Vector(msv.lanes, u8), @ptrCast(cost[k..].ptr)).*;
+            const sv = (@max(diag, xbv) +| biasv) -| cv;
+            xev = @max(xev, sv);
+            @as(*align(1) @Vector(msv.lanes, u8), @ptrCast(cur[k..].ptr)).* = sv;
+        }
+        const xe = @reduce(.Max, xev);
+        if (xe >= ssv_thresh) {
+            const hs = pos -| pad_left;
+            const he = @min(seq_len, pos + pad_right + 1);
+            if (has_win and hs <= win_end) {
+                win_end = @max(win_end, he);
+            } else if (has_win) {
+                try out.append(gpa, .{ .seq = seq, .start = @intCast(win_start), .end = @intCast(win_end), .tag = tag, .rev = rev });
+                win_start = hs;
+                win_end = he;
+            } else {
+                has_win = true;
+                win_start = hs;
+                win_end = he;
+            }
+        } else if (has_win and pos >= win_end) {
+            try out.append(gpa, .{ .seq = seq, .start = @intCast(win_start), .end = @intCast(win_end), .tag = tag, .rev = rev });
+            has_win = false;
+        }
+        const t = prev;
+        prev = cur;
+        cur = t;
+    }
+    if (has_win) {
+        try out.append(gpa, .{ .seq = seq, .start = @intCast(win_start), .end = @intCast(win_end), .tag = tag, .rev = rev });
+    }
+}
+
 fn buildTestRnaHmm(gpa: std.mem.Allocator, query: []const u8) !Hmm {
     const m = query.len;
     const mat = try gpa.alloc(f32, m * 4);
@@ -558,7 +914,7 @@ test "viterbi fused Hillis-Steele D->D matches scalar reference across model len
         var seq: [180]u8 = undefined;
         for (&seq) |*c| c.* = prng.random().uintLessThan(u8, 4);
         try std.testing.expectEqual(
-            vp.passWindowImpl(&seq, false, 0, seq.len, 0.006, vit_scratch, true),
+            vp.passWindowImpl(&seq, false, 0, seq.len, 0.006, vit_scratch, true, true),
             vp.passWindow(&seq, false, 0, seq.len, 0.006, vit_scratch),
         );
         // Plant a gapped hit (3-base deletion + 1-base insertion) when long enough.
@@ -573,7 +929,7 @@ test "viterbi fused Hillis-Steele D->D matches scalar reference across model len
             pos += 1;
         }
         try std.testing.expectEqual(
-            vp.passWindowImpl(&seq, false, 0, seq.len, 0.006, vit_scratch, true),
+            vp.passWindowImpl(&seq, false, 0, seq.len, 0.006, vit_scratch, true, true),
             vp.passWindow(&seq, false, 0, seq.len, 0.006, vit_scratch),
         );
         if (len >= 56) {
@@ -590,4 +946,97 @@ test "viterbi fused Hillis-Steele D->D matches scalar reference across model len
             try std.testing.expect(passSsvWindows(&mp, &vp, &rev, true, ssv_thresh, 0.006, ssv_scratch, vit_scratch, 20));
         }
     }
+}
+
+test "viterbi addInf absorbs neg_inf and Hillis-Steele matches scalar with forbidden D->D" {
+    const gpa = std.testing.allocator;
+    // Direct counterexample showing raw `+|` fails to absorb neg_inf.
+    try std.testing.expectEqual(@as(i16, -2768), @as(i16, 30000) +| neg_inf);
+    try std.testing.expectEqual(neg_inf, addInf(30000, neg_inf));
+    try std.testing.expectEqual(neg_inf, addInf(neg_inf, 30000));
+    try std.testing.expectEqual(@as(i16, 32767), addInf(30000, 10000));
+
+    // Build a model with forbidden D->D transitions (p_dd = 0 => neg_inf) at
+    // block boundaries and interior lanes, plus strong positive match scores.
+    const q = "AACUCCGGAAUGUUCCCAGGUACAAUCCUGGCCAAUUUGGGCCAAACCGGUUGGCA";
+    var hmm = try buildTestRnaHmm(gpa, q);
+    defer hmm.deinit(gpa);
+    for ([_]usize{ 2, 7, 8, 9, 15, 16, 23, 24, 31 }) |k| {
+        hmm.trans[k][hmm_mod.trans_dd] = 0;
+        hmm.trans[k][hmm_mod.trans_dm] = 1.0;
+    }
+    var vp = try VitProfile.init(gpa, &hmm);
+    defer vp.deinit(gpa);
+    // Inject extreme near-overflow scores into tdd/rsc? Test direct addInf in
+    // table invariants: forbidden slots remain neg_inf.
+    try std.testing.expectEqual(neg_inf, vp.tdd_shifted[7]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_carry[7]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_s1[7]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_s2[7]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_s4[7]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_carry[8]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_s2[9]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_carry[15]);
+    try std.testing.expectEqual(neg_inf, vp.tdd_s4[19]);
+
+    const vit_scratch = try gpa.alloc(i16, vp.scratchShorts());
+    defer gpa.free(vit_scratch);
+    var prng = std.Random.DefaultPrng.init(42);
+    var seq: [140]u8 = undefined;
+    for (&seq) |*c| c.* = prng.random().uintLessThan(u8, 4);
+    for (q, 0..) |ch, qi| {
+        if (qi >= 12 and qi < 18) continue;
+        seq[10 + qi - (if (qi >= 18) @as(usize, 6) else 0)] = alphabet.rna_map[ch];
+    }
+    try std.testing.expectEqual(
+        vp.passWindowImpl(&seq, false, 0, seq.len, 0.006, vit_scratch, true, true),
+        vp.passWindow(&seq, false, 0, seq.len, 0.006, vit_scratch),
+    );
+}
+
+test "collectSsvWindows + 4-slot evalWindowsBatch matches passSsvWindows" {
+    const gpa = std.testing.allocator;
+    const q = "AACUCCGGAAUGUUCCCAGGUACAAUCCUGGCCAAUUUGGGCCAAACCGGUUGGCA";
+    var hmm = try buildTestRnaHmm(gpa, q);
+    defer hmm.deinit(gpa);
+    var mp = try msv.Profile.init(gpa, &hmm);
+    defer mp.deinit(gpa);
+    var vp = try VitProfile.init(gpa, &hmm);
+    defer vp.deinit(gpa);
+
+    const ssv_scratch = try gpa.alloc(u8, mp.rowBytes());
+    defer gpa.free(ssv_scratch);
+    const vit_scratch = try gpa.alloc(i16, vp.scratchShorts());
+    defer gpa.free(vit_scratch);
+    const batch_scratch = try gpa.alloc(i16, vp.batchScratchShorts());
+    defer gpa.free(batch_scratch);
+
+    var prng = std.Random.DefaultPrng.init(99);
+    var seqs: [10][420]u8 = undefined;
+    for (&seqs, 0..) |*s, i| {
+        for (s) |*c| c.* = prng.random().uintLessThan(u8, 4);
+        if (i % 3 == 0) {
+            for (q, 0..) |ch, qi| s[60 + qi] = alphabet.rna_map[ch];
+        } else if (i % 3 == 1) {
+            for (q, 0..) |ch, qi| s[300 - qi] = alphabet.rna_complement[alphabet.rna_map[ch]];
+        } else if (i == 5) {
+            // Partial weak hit that passes SSV but may fail or pass Viterbi.
+            for (q[0..28], 0..) |ch, qi| s[150 + qi] = alphabet.rna_map[ch];
+        }
+    }
+
+    const ssv_thresh = mp.ssvMinXe(0.025);
+    var expected: [10]bool = @splat(false);
+    var actual: [10]bool = @splat(false);
+    var windows: std.ArrayList(VitWindow) = .empty;
+    defer windows.deinit(gpa);
+
+    for (&seqs, 0..) |*s, i| {
+        const rev = (i % 3 == 1);
+        const hint: usize = if (i % 3 == 0) 60 else if (i % 3 == 1) 119 else 0;
+        expected[i] = passSsvWindows(&mp, &vp, s, rev, ssv_thresh, 0.006, ssv_scratch, vit_scratch, hint);
+        try collectSsvWindows(gpa, &mp, s, rev, @intCast(i), ssv_thresh, ssv_scratch, hint, &windows);
+    }
+    vp.evalWindowsBatch(windows.items, 0.006, batch_scratch, &actual);
+    try std.testing.expectEqualSlices(bool, &expected, &actual);
 }

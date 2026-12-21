@@ -24,9 +24,12 @@ to the original database size.
 - **RNA**: `zafdb msv` reproduces HMMER 3.4's `p7_SSVFilter_longtarget`
   (fixed `MAXL` threshold, constant `xb`, early exit) on both strands
   (`--strand both|watson|crick`, default `both`), splitting long contigs into
-  64 KiB overlapping windows on Metal GPU, followed by Stage 2 16-bit Viterbi
-  (`p7_ViterbiFilter_longtarget` with fused 8-lane Hillis-Steele `D->D`
-  prefix-max, `--nobias`, asymmetric padded hit windows) to prune false
+  uniform 4 KiB overlapping segments on Metal GPU (grouped `W = 4/8` kernels
+  with atomic `first_hit` strand coordinates), followed by Stage 2 16-bit
+  Viterbi (`p7_ViterbiFilter_longtarget` with fused 8-lane Hillis-Steele
+  `D->D` prefix-max, `neg_inf`-absorbing `addInf` when forbidden transitions
+  exist, zero-overhead fast path otherwise, 4-slot interleaved single-window
+  batching, `--nobias`, asymmetric padded hit windows) to prune false
   positives by 8–12×. Defaults are `--max-p 0.025` (looser than `nhmmer`'s
   `--F1 0.02`) and `--vit-p 0.006` (2× looser than `--F2 0.003`; pass
   `--vit-p 0` to disable Stage 2). `tools/af3_search.py` passes
@@ -98,10 +101,27 @@ pass for all queries, then for each label and database runs `zafdb extract`
 and jackhmmer (AF3 flags, `-Z` from `meta.json`, all CPUs split over
 `--jobs` runs; pass `--dom-z` to also set `--domZ`). `--compare ROOT` checks
 every output against `ROOT/<label>/<db>/` from a full search. With `--gpu` it
-runs one GPU pass per query, longest first, and starts each query's jackhmmer
-runs on the CPU while the GPU scans the next query. jackhmmer's output does not
-depend on `--cpu`; it scaled from 67 s on 2 threads to 18 s on 8 for 380 k
-candidates.
+runs one GPU pass per query, longest first (Hybrid GPU + CPU on the first
+pass, GPU-only on subsequent passes so CPU cores overlap `jackhmmer`/`nhmmer`
+runs from earlier passes). jackhmmer's output does not depend on `--cpu`; it
+scaled from 67 s on 2 threads to 18 s on 8 for 380 k candidates.
+
+`tools/af3_json.py` wraps `af3_search.py` for AlphaFold 3 input JSON files
+(`dialect: "alphafold3"`), deduplicating protein and RNA chains (including
+homomers where `id` is a list), preserving DNA/ligand/modification fields, and
+writing inline `unpairedMsa`/`pairedMsa` or `*Path` equivalents (`--use-paths`,
+automatically bumping `version` to at least 2).
+
+### Formal verification (Lean 4)
+
+Pure Lean 4 (`v4.36.0`, no Mathlib) proofs in `proofs/` verify:
+- `ZafdbProofs/Base20Codec.lean` — `base20` triple packing (`20^3 = 8000 < 2^13`), exact roundtrip, and byte coverage.
+- `ZafdbProofs/HillisSteeleDD.lean` — raw `+|` non-absorption / non-associativity counterexamples, `addSat16 = addInf16` fast-path soundness (`b ≤ 0 ∧ b ≠ negInf`), underflow counterexample, and 8-lane Hillis-Steele `D->D` equivalence to the sequential recurrence under `NoBlockUnderflow`.
+- `ZafdbProofs/SsvWindowEquiv.lean` — 8-bit saturating SSV monotonicity, `M - 1` diagonal horizon, overlapping segment equivalence, `rnaComplement` involution, and short-sequence / single-hit bypass soundness.
+
+```bash
+cd proofs && lake build
+```
 
 The hash table of `build` holds up to `0.75 * 2^N` distinct sequences for
 `--capacity-log2 N` (default 31, enough for the four AF3 protein databases;
@@ -171,10 +191,11 @@ Header + offset compression in v1 (`hdr_level=9`, `hdr_block_recs=16384`): `68.0
 | `build --alphabet rna` (95.1 GB FASTA) | `257 s` (4m17s), `87 GiB` v0 |
 | `compact` (`mask_len+mid/zstd-1`, `hdr L9/16k`) | `66.1 s`; `24 GiB` v1 (`-72.4%`, `seq.res.zst` `25.37 GB` = `2.309 b/nt`, headers `4.74 GB` → `0.59 GB`) |
 | `dump` roundtrip (`--alphabet rna`) | `rfam`: `ok records=871599`; `rnacentral`: `ok records=15630712` (~67 s) |
-| `af3_search.py --compare` on real `rfam` (4 queries: 99 nt, 80 nt RC, 48 nt, 33 nt; defaults `--max-p 0.025 --vit-p 0.006`) | **8/8 `identical=True`** (CPU 5 s, GPU 3 s) |
-| `af3_search.py --compare` on real `rnacentral` (15.6M records, 13 GiB, 2 queries: 99 nt, 48 nt) | Raw `nhmmer` (30 CPU): `129.3 s`; zafdb CPU: **`24 s` (`5.4×`)**, GPU: **`29 s` (`4.5×`)** — **4/4 `identical=True`** (`262k` / `358k` candidates) |
+| `af3_search.py --compare` on real `rfam` (4 queries: 99 nt, 80 nt RC, 48 nt, 33 nt; defaults `--max-p 0.025 --vit-p 0.006`) | **8/8 `identical=True`** (CPU 5 s, GPU hybrid **4 s**) |
+| `af3_search.py --compare` on real `rnacentral` (15.6M records, 13 GiB, 2 queries: 99 nt, 48 nt) | Raw `nhmmer` (30 CPU): `129.3 s`; zafdb CPU: **`24 s` (`5.4×`)**, GPU hybrid: **`26 s` (`5.0×`)** — **4/4 `identical=True`** (`262k` / `358k` candidates) |
 | `msv`, full `zafdb-rna`, 3 queries (99, 80, 48 nt), dual-strand, Stage 1 only (`--max-p 0.04 --vit-p 0`) | CPU (30 cores): `32.5 s` (`614.5 Gcells/s`); GPU-only: `64.7 s` (`308.4 Gcells/s`, 0 retries); Hybrid (GPU+29 CPU): **`21.7 s` (`918.1 Gcells/s`, 0 retries)** — `22.1M / 15.6M / 25.1M` passed |
-| `msv`, full `zafdb-rna`, 3 queries (99, 80, 48 nt), dual-strand, Stage 1+2 (`--max-p 0.025 --vit-p 0.006`) | CPU (30 cores): `95.6 s`; GPU-only: `147.7 s` (0 retries); Hybrid (GPU+29 CPU): **`87.6 s`** (0 retries) — **`1.79M / 2.00M / 2.83M` passed (`-87%` to `-92%`)**, all `.pass` byte-identical |
-| `af3_search.py --gpu` end-to-end, all 3 RNA DBs (95.1 GB FASTA), 1 query (99 nt, incl. A3M assembly) | **`94.6 s`** (`msv` 69.9 s, `extract+nhmmer`: `rfam` 0.1+3.4 s / `52k` cand, `rnacentral` 1.1+10.1 s / `262k` cand, `nt_rna` 3.9+19.4 s / `1.53M` cand; `unpaired.a3m` `17,130` seqs) |
+| `msv`, full `zafdb-rna`, 3 queries (99, 80, 48 nt), dual-strand, Stage 1+2 (`--max-p 0.025 --vit-p 0.006`) | CPU (30 cores): **`92.3 s` (`216.2 Gcells/s`)**; GPU-only: **`136.8 s` (`145.8 Gcells/s`, 0 retries)**; Hybrid (GPU+29 CPU): **`82.6 s` (`241.7 Gcells/s`, 0 retries)** — **`1.79M / 2.00M / 2.83M` passed (`-87%` to `-92%`)**, all `.pass` byte-identical |
+| `af3_search.py --gpu` end-to-end, all 3 RNA DBs (95.1 GB FASTA), 1 query (99 nt, incl. A3M assembly) | **`80 s`** (`msv` **54 s**, `extract+nhmmer`: `rfam` 1.8 s / `52k` cand, `rnacentral` 8.6 s / `262k` cand, `nt_rna` 19.0 s / `1.53M` cand; down from `94.6 s` / `msv` `69.9 s`) |
+| `af3_json.py --gpu --use-paths`, mixed AF3 JSON (`1ash_A` homomer + `rna_norm` + ATP, all 7 DBs = 422 GB FASTA) | **`116 s`** (protein 4-DB **`47 s`**, `msv` 31 s, `unpaired` `213` / `paired` `265` seqs; RNA 3-DB **`69 s`**, `msv` 43 s, `unpaired` `17,130` seqs; outputs AF3 JSON v2) |
 
 Note: the throughput figure above counts single-strand residues × model length; both strands are scanned in dual-strand mode.

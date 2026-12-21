@@ -3,8 +3,9 @@
 //!
 //! Search order for `libzstd`:
 //!   1. `$ZAFDB_LIBZSTD`
-//!   2. `libzstd.dylib` / `libzstd.1.dylib` / `/opt/homebrew/lib/libzstd.dylib` / `/usr/local/lib/libzstd.dylib`
-//!   3. `libzstd.so.1` / `libzstd.so`
+//!   2. Standard library names / Homebrew / `/usr/local` / `~/.nix-profile`
+//!   3. Prefix relative to `zstd` found in `$PATH` (`realpath` → `../lib/libzstd*`)
+//!   4. `/nix/store/*-zstd-*/lib/libzstd*` (skipping `.drv`)
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,6 +43,59 @@ fn sym(comptime T: type, handle: *anyopaque, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(p));
 }
 
+fn platformLibNames() []const []const u8 {
+    return if (builtin.os.tag == .macos)
+        &.{ "libzstd.dylib", "libzstd.1.dylib" }
+    else
+        &.{ "libzstd.so.1", "libzstd.so" };
+}
+
+fn tryLoadPrefix(prefix: []const u8) ?*anyopaque {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (platformLibNames()) |lib_name| {
+        if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/lib/{s}", .{ prefix, lib_name })) |p| {
+            path_buf[p.len] = 0;
+            if (loadFrom(@ptrCast(p.ptr))) |h| return h;
+        } else |_| {}
+    }
+    return null;
+}
+
+extern "c" fn realpath(file_name: [*:0]const u8, resolved_name: [*]u8) ?[*:0]u8;
+
+fn tryLoadFromPathZstd() ?*anyopaque {
+    const path_env_ptr = std.c.getenv("PATH") orelse return null;
+    const path_env = std.mem.span(path_env_ptr);
+    var cand_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const cand = std.fmt.bufPrint(cand_buf[0 .. cand_buf.len - 1], "{s}/zstd", .{dir}) catch continue;
+        cand_buf[cand.len] = 0;
+        const resolved_ptr = realpath(@ptrCast(cand.ptr), &real_buf) orelse continue;
+        const resolved = std.mem.span(resolved_ptr);
+        const bin_dir = std.fs.path.dirname(resolved) orelse continue;
+        const prefix = std.fs.path.dirname(bin_dir) orelse continue;
+        if (tryLoadPrefix(prefix)) |h| return h;
+    }
+    return null;
+}
+
+fn tryLoadFromNixStore() ?*anyopaque {
+    const dir = std.c.opendir("/nix/store") orelse return null;
+    defer _ = std.c.closedir(dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (std.c.readdir(dir)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (std.mem.endsWith(u8, name, ".drv")) continue;
+        if (std.mem.indexOf(u8, name, "-zstd-") == null) continue;
+        const prefix = std.fmt.bufPrint(&path_buf, "/nix/store/{s}", .{name}) catch continue;
+        if (tryLoadPrefix(prefix)) |h| return h;
+    }
+    return null;
+}
+
 fn initLib() void {
     var handle: ?*anyopaque = null;
     if (std.c.getenv("ZAFDB_LIBZSTD")) |env| {
@@ -72,6 +126,8 @@ fn initLib() void {
                 } else |_| {}
             }
         }
+        if (handle == null) handle = tryLoadFromPathZstd();
+        if (handle == null) handle = tryLoadFromNixStore();
     }
     const h = handle orelse return;
     lib_state = .{

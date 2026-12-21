@@ -125,6 +125,7 @@ const Worker = struct {
     masks: std.ArrayList(u8) = .empty,
     ssv_hits: std.ArrayList(bool) = .empty,
     ssv_first_hit: std.ArrayList(u32) = .empty,
+    vit_windows: std.ArrayList(viterbi.VitWindow) = .empty,
     dctx: zstd.DCtx = .{ .ptr = null, .lib = null },
     io_ns: u64 = 0,
     compute_ns: u64 = 0,
@@ -183,24 +184,32 @@ const Worker = struct {
             if (sh.opts.strand == .both or sh.opts.strand == .watson) {
                 @memset(self.ssv_first_hit.items, none);
                 self.scoreSsvPassFirstHit(p, block, count, false, thresh, false);
+                self.vit_windows.clearRetainingCapacity();
                 for (self.ssv_first_hit.items, 0..) |fh, i| {
                     if (fh == none) continue;
                     const seq = block[self.starts.items[i]..self.starts.items[i + 1]];
-                    if (viterbi.passSsvWindows(p, vp, seq, false, thresh, vit_p, self.scratch[0..p.rowBytes()], self.vit_scratch[0..vp.scratchShorts()], fh)) {
+                    if (viterbi.isSingleWindow(p, seq.len, fh)) {
+                        try self.vit_windows.append(self.gpa, .{ .seq = seq, .start = 0, .end = @intCast(seq.len), .tag = @intCast(i), .rev = false });
+                    } else if (viterbi.passSsvWindows(p, vp, seq, false, thresh, vit_p, self.scratch[0..p.rowBytes()], self.vit_scratch[0..vp.scratchShorts()], fh)) {
                         self.ssv_hits.items[i] = true;
                     }
                 }
+                vp.evalWindowsBatch(self.vit_windows.items, vit_p, self.vit_scratch[0..vp.batchScratchShorts()], self.ssv_hits.items);
             }
             if (sh.opts.strand == .both or sh.opts.strand == .crick) {
                 @memset(self.ssv_first_hit.items, none);
                 self.scoreSsvPassFirstHit(p, block, count, true, thresh, sh.opts.strand == .both);
+                self.vit_windows.clearRetainingCapacity();
                 for (self.ssv_first_hit.items, 0..) |fh, i| {
                     if (fh == none) continue;
                     const seq = block[self.starts.items[i]..self.starts.items[i + 1]];
-                    if (viterbi.passSsvWindows(p, vp, seq, true, thresh, vit_p, self.scratch[0..p.rowBytes()], self.vit_scratch[0..vp.scratchShorts()], fh)) {
+                    if (viterbi.isSingleWindow(p, seq.len, fh)) {
+                        try self.vit_windows.append(self.gpa, .{ .seq = seq, .start = 0, .end = @intCast(seq.len), .tag = @intCast(i), .rev = true });
+                    } else if (viterbi.passSsvWindows(p, vp, seq, true, thresh, vit_p, self.scratch[0..p.rowBytes()], self.vit_scratch[0..vp.scratchShorts()], fh)) {
                         self.ssv_hits.items[i] = true;
                     }
                 }
+                vp.evalWindowsBatch(self.vit_windows.items, vit_p, self.vit_scratch[0..vp.batchScratchShorts()], self.ssv_hits.items);
             }
         } else {
             if (sh.opts.strand == .both or sh.opts.strand == .watson) {
@@ -506,7 +515,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         for (hmms, vit_profiles_storage) |*h, *vp| {
             vp.* = try viterbi.VitProfile.init(gpa, h);
             vits_loaded += 1;
-            max_vit_shorts = @max(max_vit_shorts, vp.scratchShorts());
+            max_vit_shorts = @max(max_vit_shorts, vp.batchScratchShorts());
         }
     }
     defer {
@@ -551,6 +560,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void
         w.masks.deinit(gpa);
         w.ssv_hits.deinit(gpa);
         w.ssv_first_hit.deinit(gpa);
+        w.vit_windows.deinit(gpa);
         gpa.free(w.scratch);
         if (w.vit_scratch.len > 0) gpa.free(w.vit_scratch);
     };

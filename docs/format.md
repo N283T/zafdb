@@ -65,8 +65,8 @@ comp_len: u64, raw_len: u64, exc_off: u64, exc_len: u64 }`):
 - **`zstd`** (default, `seq.res.zst`): Each chunk is an independent Zstandard
   frame (level 1 by default: faster and smaller than levels 3–12 on dense
   amino-acid bytes; ~93 GiB / 99.9 GB on AF3 v3.0). Decompressed via `libzstd`
-  when available (`$ZAFDB_LIBZSTD` or standard paths), with a pure-Zig
-  `std.compress.zstd` fallback.
+  when available (`$ZAFDB_LIBZSTD`, standard paths, `$PATH` `zstd` `../lib`,
+  or `/nix/store/*-zstd-*/lib`), with a pure-Zig `std.compress.zstd` fallback.
 - **`base20`** (`seq.res.b20` + `seq.exc`, protein stores only): Pure-Zig fixed
   packing of 3 canonical residues (`0..19`) into 13 bits (`20^3 = 8000 < 2^13`,
   4.333 b/r), with non-canonical codes (`>= 20`, ~0.11%) stored as

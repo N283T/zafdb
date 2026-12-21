@@ -7,7 +7,7 @@
 using namespace metal;
 
 struct SsvParams { uint first; uint n; uint stride; uint bias; uint xb; uint thresh; };
-struct SsvWork { uint start; uint end; uint target_idx; uint rev; };
+struct SsvWork { uint start; uint end; uint target_idx; uint rev; uint strand_base; };
 
 #define N_CODES 18
 #define STRIDE (CELLS * W)
@@ -21,7 +21,7 @@ constant uchar RNA_COMP[18] = {
 kernel void ssv(device const uchar* res [[buffer(0)]],
                 device const SsvWork* work [[buffer(1)]],
                 device const uchar* costs_dev [[buffer(2)]],
-                device uchar* passed [[buffer(3)]],
+                device atomic_uint* first_hit [[buffer(3)]],
                 device atomic_uint* counter [[buffer(4)]],
                 constant SsvParams& p [[buffer(5)]],
                 ushort lane [[thread_index_in_simdgroup]],
@@ -42,7 +42,7 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
   const dp_t xb = dp_t(p.xb);
   const dp_t thresh = dp_t(p.thresh);
 
-  uint i = 0, b = 0, target_idx = 0;
+  uint i = 0, b = 0, target_idx = 0, pos = 0;
   bool rev = false;
   bool need = true;
   bool exhausted = false;
@@ -65,6 +65,7 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
         i = rev ? w.end : w.start;
         b = rev ? w.start : w.end;
         target_idx = w.target_idx;
+        pos = w.strand_base;
         if (w.start >= w.end) {
           need = true;
           for (uint j = 0; j < CELLS; j++) dp[j] = 0;
@@ -115,10 +116,13 @@ kernel void ssv(device const uchar* res [[buffer(0)]],
     if (active) {
       bool finished = false;
       if (xe >= thresh) {
-        if (g == 0) passed[target_idx * 2u + (rev ? 1u : 0u)] = 1;
+        if (g == 0) {
+          atomic_fetch_min_explicit(&first_hit[target_idx * 2u + (rev ? 1u : 0u)], pos, memory_order_relaxed);
+        }
         finished = true;
       } else {
         i = rev ? (i - 1u) : (i + 1u);
+        pos++;
         if (i == b) finished = true;
       }
       need = finished;

@@ -381,6 +381,8 @@ def search_db(
             check=True,
         )
     t1 = time.time()
+    with cand.open("rb") as f:
+        n_cand = sum(1 for line in f if line.startswith(b">"))
     z_value = str(meta[db]["records"])
     cmd = [
         "jackhmmer",
@@ -405,11 +407,14 @@ def search_db(
         ]
     )
     (d / "command.json").write_text(json.dumps(cmd, indent=2) + "\n")
-    with (d / "search.log").open("w") as f:
-        subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
+    if n_cand == 0:
+        (d / "hits.sto").write_bytes(b"")
+        (d / "hits.tbl").write_text("")
+        (d / "search.log").write_text("0 candidates extracted; skipped jackhmmer\n")
+    else:
+        with (d / "search.log").open("w") as f:
+            subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
     t2 = time.time()
-    with cand.open("rb") as f:
-        n_cand = sum(1 for line in f if line.startswith(b">"))
     if not args.keep_candidates:
         cand.unlink()
     result: dict = dict(
@@ -859,10 +864,11 @@ def main(argv: list[str] | None = None) -> int:
 
     with ThreadPoolExecutor(args.jobs) as ex:
         futures = []
-        for group in passes:
-            log(
-                f"msv: {', '.join(group)} over {', '.join(dbs)}{' (GPU)' if args.gpu else ''}"
-            )
+        for pass_idx, group in enumerate(passes):
+            mode_note = ""
+            if args.gpu:
+                mode_note = " (GPU hybrid)" if pass_idx == 0 else " (GPU)"
+            log(f"msv: {', '.join(group)} over {', '.join(dbs)}{mode_note}")
             t0 = time.time()
             msv_cmd = [
                 str(zafdb_bin),
@@ -882,7 +888,9 @@ def main(argv: list[str] | None = None) -> int:
             if is_rna and args.strand != "both":
                 msv_cmd.extend(["--strand", args.strand])
             if args.gpu:
-                msv_cmd.extend(["--gpu", "--gpu-cpu-threads", "0"])
+                msv_cmd.append("--gpu")
+                if pass_idx > 0:
+                    msv_cmd.extend(["--gpu-cpu-threads", "0"])
             msv_cmd.extend(str(args.out / label / "query.hmm") for label in group)
             with (args.out / "msv.log").open("a") as f:
                 subprocess.run(msv_cmd, stderr=f, check=True)

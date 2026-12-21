@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import af3_json
 import af3_search
 
 
@@ -379,6 +380,189 @@ class EndToEndTests(unittest.TestCase):
                             # Aligned width (uppercase + '-') must equal query length.
                             ungapped_ins = af3_search._LOWER_RE.sub("", seq)
                             self.assertEqual(len(ungapped_ins), len(qseq))
+
+    def test_af3_json_mixed_protein_rna_inline_and_paths(self) -> None:
+        if not (
+            shutil.which("hmmbuild")
+            and shutil.which("jackhmmer")
+            and shutil.which("nhmmer")
+            and shutil.which("hmmalign")
+        ):
+            self.skipTest("HMMER tools not found in PATH")
+        zafdb_bin = af3_search.DEFAULT_ZAFDB_BIN
+        if not zafdb_bin.is_file():
+            self.skipTest(f"zafdb binary not built at {zafdb_bin}")
+
+        rng = random.Random(303)
+        aa = "ACDEFGHIKLMNPQRSTVWY"
+        nt = "ACGU"
+        p_seq = "".join(rng.choice(aa) for _ in range(70))
+        p_keep = "".join(rng.choice(aa) for _ in range(50))
+        r_seq = "".join(rng.choice(nt) for _ in range(75))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            prot_fa = tmp / "uniref90.fa"
+            prot_fa.write_text(
+                f">p_hit\n{_mutate(rng, p_seq, 0.1)}\n"
+                + "".join(
+                    f">p_d{i}\n{''.join(rng.choice(aa) for _ in range(70))}\n"
+                    for i in range(60)
+                )
+            )
+            uniprot_fa = tmp / "uniprot.fa"
+            uniprot_fa.write_text(
+                f">u_hit\n{_mutate(rng, p_seq, 0.1)}\n"
+                + "".join(
+                    f">u_d{i}\n{''.join(rng.choice(aa) for _ in range(70))}\n"
+                    for i in range(60)
+                )
+            )
+            rna_fa = tmp / "rfam.fa"
+            rna_fa.write_text(
+                f">r_hit\n{_mutate_nt(rng, r_seq, 0.05)}\n"
+                + "".join(
+                    f">r_d{i}\n{''.join(rng.choice(nt) for _ in range(80))}\n"
+                    for i in range(60)
+                )
+            )
+
+            prot_store = tmp / "prot_store"
+            rna_store = tmp / "rna_store"
+            subprocess.run(
+                [
+                    str(zafdb_bin),
+                    "build",
+                    "--out",
+                    str(prot_store),
+                    "--capacity-log2",
+                    "12",
+                    f"uniprot={uniprot_fa}",
+                    f"uniref90={prot_fa}",
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [
+                    str(zafdb_bin),
+                    "build",
+                    "--alphabet",
+                    "rna",
+                    "--out",
+                    str(rna_store),
+                    "--capacity-log2",
+                    "12",
+                    f"rfam={rna_fa}",
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+
+            input_json = tmp / "in.json"
+            payload = {
+                "name": "mixed_test",
+                "modelSeeds": [1],
+                "dialect": "alphafold3",
+                "version": 1,
+                "bondedAtomPairs": [[["A", 1, "CA"], ["L", 1, "C1"]]],
+                "sequences": [
+                    {"protein": {"id": ["A", "B"], "sequence": p_seq}},
+                    {"protein": {"id": "C", "sequence": p_seq}},
+                    {
+                        "protein": {
+                            "id": "P",
+                            "sequence": p_keep,
+                            "unpairedMsa": ">custom\n" + p_keep + "\n",
+                            "pairedMsa": "",
+                        }
+                    },
+                    {"rna": {"id": ["D", "E"], "sequence": r_seq}},
+                    {"dna": {"id": "F", "sequence": "ACGTACGT"}},
+                    {"ligand": {"id": "L", "ccdCodes": ["ATP"]}},
+                ],
+            }
+            input_json.write_text(json.dumps(payload))
+
+            # Inline mode.
+            out_inline = tmp / "out_inline.json"
+            rc = af3_json.main(
+                [
+                    "--input",
+                    str(input_json),
+                    "--output",
+                    str(out_inline),
+                    "--work-dir",
+                    str(tmp / "work_inline"),
+                    "--protein-zafdb",
+                    str(prot_store),
+                    "--rna-zafdb",
+                    str(rna_store),
+                    "--jobs",
+                    "2",
+                    "--cpu",
+                    "2",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            res = json.loads(out_inline.read_text())
+            self.assertEqual(res["version"], 1)
+            self.assertEqual(res["bondedAtomPairs"], payload["bondedAtomPairs"])
+            seqs = res["sequences"]
+            # Homomer and duplicate chain share identical MSAs.
+            self.assertIn(">p_hit", seqs[0]["protein"]["unpairedMsa"])
+            self.assertIn(">u_hit", seqs[0]["protein"]["pairedMsa"])
+            self.assertEqual(
+                seqs[0]["protein"]["unpairedMsa"], seqs[1]["protein"]["unpairedMsa"]
+            )
+            # Pre-populated chain preserved without --overwrite.
+            self.assertEqual(seqs[2]["protein"]["unpairedMsa"], ">custom\n" + p_keep + "\n")
+            self.assertEqual(seqs[2]["protein"]["pairedMsa"], "")
+            # Only 1 unique protein was searched (p_keep skipped).
+            self.assertEqual(
+                len(list((tmp / "work_inline" / "protein").glob("prot_*"))), 1
+            )
+            # RNA populated, DNA/ligand preserved untouched.
+            self.assertIn(">r_hit", seqs[3]["rna"]["unpairedMsa"])
+            self.assertEqual(seqs[4], {"dna": {"id": "F", "sequence": "ACGTACGT"}})
+            self.assertEqual(seqs[5], {"ligand": {"id": "L", "ccdCodes": ["ATP"]}})
+
+            # --use-paths + --overwrite mode.
+            out_paths = tmp / "out_paths.json"
+            rc = af3_json.main(
+                [
+                    "--input",
+                    str(input_json),
+                    "--output",
+                    str(out_paths),
+                    "--work-dir",
+                    str(tmp / "work_paths"),
+                    "--protein-zafdb",
+                    str(prot_store),
+                    "--rna-zafdb",
+                    str(rna_store),
+                    "--jobs",
+                    "2",
+                    "--cpu",
+                    "2",
+                    "--use-paths",
+                    "--overwrite",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            res_p = json.loads(out_paths.read_text())
+            self.assertEqual(res_p["version"], 2)
+            p0 = res_p["sequences"][0]["protein"]
+            self.assertNotIn("unpairedMsa", p0)
+            self.assertNotIn("pairedMsa", p0)
+            self.assertTrue(Path(p0["unpairedMsaPath"]).is_file())
+            self.assertTrue(Path(p0["pairedMsaPath"]).is_file())
+            p_over = res_p["sequences"][2]["protein"]
+            self.assertNotIn("unpairedMsa", p_over)
+            self.assertTrue(Path(p_over["unpairedMsaPath"]).is_file())
+            r0 = res_p["sequences"][3]["rna"]
+            self.assertNotIn("unpairedMsa", r0)
+            self.assertTrue(Path(r0["unpairedMsaPath"]).is_file())
 
 
 if __name__ == "__main__":
