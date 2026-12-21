@@ -84,6 +84,15 @@ def _mutate(rng: random.Random, seq: str, rate: float) -> str:
     return "".join(rng.choice(aa) if rng.random() < rate else c for c in seq)
 
 
+def _mutate_nt(rng: random.Random, seq: str, rate: float) -> str:
+    nt = "ACGU"
+    return "".join(rng.choice(nt) if rng.random() < rate else c for c in seq)
+
+
+def _revcomp_rna(seq: str) -> str:
+    return seq.translate(str.maketrans("ACGU", "UGCA"))[::-1]
+
+
 class EndToEndTests(unittest.TestCase):
     """Compare af3_search.py against full jackhmmer and verify template search."""
 
@@ -225,6 +234,151 @@ class EndToEndTests(unittest.TestCase):
                             len(af3_search.tbl_rows(out / label / "pdb_seqres" / "hits.tbl")),
                             0,
                         )
+
+    def test_matches_full_nhmmer_rna(self) -> None:
+        if not (
+            shutil.which("hmmbuild")
+            and shutil.which("nhmmer")
+            and shutil.which("hmmalign")
+        ):
+            self.skipTest("HMMER RNA tools not found in PATH")
+        zafdb_bin = af3_search.DEFAULT_ZAFDB_BIN
+        if not zafdb_bin.is_file():
+            self.skipTest(f"zafdb binary not built at {zafdb_bin}")
+
+        rng = random.Random(101)
+        nt = "ACGU"
+        q_long = "".join(rng.choice(nt) for _ in range(85))
+        q_short = "".join(rng.choice(nt) for _ in range(38))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dbs: dict[str, Path] = {}
+            for name in af3_search.RNA_DBS:
+                p = tmp / f"{name}.fa"
+                lines: list[str] = []
+                # Forward hits (including DNA 'T' form), reverse-complement hits, and N/I synonyms.
+                for i in range(4):
+                    h = _mutate_nt(rng, q_long, 0.08)
+                    if i % 2 == 0:
+                        h = h.replace("U", "T")
+                    if i == 1:
+                        h = "NNN" + h + "III"
+                    lines.append(f">{name}_qlong_fwd_{i} desc {i}\n{h}\n")
+                for i in range(3):
+                    rc = _revcomp_rna(_mutate_nt(rng, q_long, 0.08))
+                    if name == "nt_rna":
+                        rc = rc.replace("U", "T")
+                    lines.append(f">{name}_qlong_rc_{i}\n{rc}\n")
+                for i in range(3):
+                    h = _mutate_nt(rng, q_short, 0.05)
+                    lines.append(f">{name}_qshort_fwd_{i}\n{h}\n")
+                for i in range(2):
+                    rc = _revcomp_rna(_mutate_nt(rng, q_short, 0.05))
+                    lines.append(f">{name}_qshort_rc_{i}\n{rc}\n")
+                # Random decoys.
+                for i in range(150):
+                    decoy = "".join(rng.choice(nt) for _ in range(rng.randint(40, 200)))
+                    lines.append(f">{name}_decoy_{i}\n{decoy}\n")
+                p.write_text("".join(lines))
+                dbs[name] = p
+
+            store = tmp / "rna_store"
+            subprocess.run(
+                [
+                    str(zafdb_bin),
+                    "build",
+                    "--alphabet",
+                    "rna",
+                    "--out",
+                    str(store),
+                    "--capacity-log2",
+                    "14",
+                    *[f"{name}={path}" for name, path in dbs.items()],
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+
+            multi_q = tmp / "rna_queries.fa"
+            multi_q.write_text(f">rna_long\n{q_long}\n>rna_short\n{q_short}\n")
+
+            # Reference full nhmmer --rna runs.
+            ref = tmp / "ref_rna"
+            for label, seq in (("rna_long", q_long), ("rna_short", q_short)):
+                qfa = ref / label / "query.fasta"
+                qfa.parent.mkdir(parents=True, exist_ok=True)
+                qfa.write_text(f">query\n{seq}\n")
+                f3 = "0.02" if len(seq) < 50 else "0.00001"
+                for name, db_path in dbs.items():
+                    d = ref / label / name
+                    d.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(
+                        [
+                            "nhmmer",
+                            "-o",
+                            "/dev/null",
+                            "--noali",
+                            "--cpu",
+                            "2",
+                            "-E",
+                            "0.001",
+                            "--rna",
+                            "-A",
+                            str(d / "hits.sto"),
+                            "--F3",
+                            f3,
+                            "--tblout",
+                            str(d / "hits.tbl"),
+                            str(qfa),
+                            str(db_path),
+                        ],
+                        check=True,
+                    )
+
+            modes = [("cpu", [])]
+            if sys.platform == "darwin":
+                modes.append(("gpu", ["--gpu"]))
+
+            for mode_name, extra_flags in modes:
+                with self.subTest(mode=mode_name):
+                    out = tmp / f"out_rna_{mode_name}"
+                    rc = af3_search.main(
+                        [
+                            "--zafdb",
+                            str(store),
+                            "--out",
+                            str(out),
+                            "--fasta",
+                            str(multi_q),
+                            "--compare",
+                            str(ref),
+                            "--jobs",
+                            "2",
+                            "--cpu",
+                            "2",
+                            *extra_flags,
+                        ]
+                    )
+                    self.assertEqual(rc, 0)
+                    summary = json.loads((out / "summary.json").read_text())
+                    self.assertEqual(summary["alphabet"], "rna")
+                    self.assertEqual(len(summary["searches"]), 6)
+                    for s in summary["searches"]:
+                        self.assertTrue(s["tbl_identical"], s)
+                        self.assertTrue(s["sto_identical"], s)
+                    for label, qseq in (("rna_long", q_long), ("rna_short", q_short)):
+                        self.assertGreater(
+                            summary["a3m"][label]["unpaired_sequences"], 1
+                        )
+                        a3m_path = out / label / "unpaired.a3m"
+                        self.assertTrue(a3m_path.is_file())
+                        recs = af3_search.parse_a3m_records(a3m_path.read_text())
+                        self.assertEqual(recs[0][1], qseq)
+                        for _, seq in recs:
+                            # Aligned width (uppercase + '-') must equal query length.
+                            ungapped_ins = af3_search._LOWER_RE.sub("", seq)
+                            self.assertEqual(len(ungapped_ins), len(qseq))
 
 
 if __name__ == "__main__":

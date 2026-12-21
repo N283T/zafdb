@@ -1,10 +1,16 @@
-"""AlphaFold 3 protein MSA and template sequence search on a zafdb store.
+"""AlphaFold 3 protein and RNA MSA (and template) sequence search on a zafdb store.
 
-Runs the zafdb 8-bit MSV prefilter across merged protein databases, then runs
-jackhmmer on the passing candidates with `-Z` set to each original database's
-record count. Optionally converts Stockholm alignments to AF3-style A3M files
-(`unpaired.a3m`, `paired.a3m`) and runs AF3's `hmmbuild` + `hmmsearch` template
-search against `pdb_seqres`.
+For protein stores, runs the zafdb 8-bit MSV prefilter across merged protein
+databases, then runs jackhmmer on the passing candidates with `-Z` set to each
+original database's record count. Optionally converts Stockholm alignments to
+AF3-style A3M files (`unpaired.a3m`, `paired.a3m`) and runs AF3's `hmmbuild` +
+`hmmsearch` template search against `pdb_seqres`.
+
+For RNA stores, runs the zafdb 8-bit dual-strand SSV prefilter, then runs
+`nhmmer --rna` on the passing candidates with `-Z` set to each original
+database's single-strand size in Megabases (`residues / 1e6`). Optionally aligns
+hits to the query profile with `hmmbuild` + `hmmalign` and merges
+`unpaired.a3m` in AF3 order (`rfam`, `rnacentral`, `nt_rna`).
 
 Output layout:
 
@@ -17,9 +23,9 @@ Output layout:
       model.fasta
       query.hmm
       <db>/hits.sto, hits.tbl, command.json, complete.json, search.log
-      unpaired.a3m          (unless --no-a3m; merged uniref90, small_bfd, mgnify)
-      paired.a3m            (unless --no-a3m; from uniprot if searched)
-      pdb_seqres/           (when --pdb-seqres is given)
+      unpaired.a3m          (unless --no-a3m)
+      paired.a3m            (protein only, unless --no-a3m; from uniprot if searched)
+      pdb_seqres/           (protein only, when --pdb-seqres is given)
         uniref90.afa, profile.hmm, hits.sto, hits.tbl, hits.a3m,
         command.json, complete.json, search.log
 
@@ -50,6 +56,9 @@ from typing import Iterable, TextIO
 
 DEFAULT_ZAFDB_BIN = Path(__file__).resolve().parents[1] / "zig-out/bin/zafdb"
 DBS = ["uniprot", "uniref90", "mgnify", "small_bfd"]
+RNA_DBS = ["rfam", "rnacentral", "nt_rna"]
+RNA_ALPHABET = "ACGU-RYMKSWHBVDN*~"
+RNA_SHORT_SEQUENCE_CUTOFF = 50
 
 AF3_JACKHMMER_FLAGS = [
     "--noali",
@@ -86,14 +95,18 @@ AF3_HMMSEARCH_FLAGS = [
     "100",
 ]
 
-# AF3 DataPipeline per-database sequence limits and unpaired merge order.
+# AF3 DataPipeline per-database sequence limits and merge orders.
 AF3_MAX_SEQUENCES: dict[str, int] = {
     "uniref90": 10_000,
     "small_bfd": 5_000,
     "mgnify": 5_000,
     "uniprot": 50_000,
+    "rfam": 10_000,
+    "rnacentral": 10_000,
+    "nt_rna": 10_000,
 }
 UNPAIRED_MERGE_ORDER = ("uniref90", "small_bfd", "mgnify")
+RNA_MERGE_ORDER = ("rfam", "rnacentral", "nt_rna")
 
 _LOWER_RE = re.compile(r"[a-z]+")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -522,9 +535,177 @@ def assemble_a3ms(out_dir: Path, label: str, query_seq: str, dbs: list[str]) -> 
     return info
 
 
+def search_db_rna(
+    args: argparse.Namespace,
+    zafdb_bin: Path,
+    meta: dict[str, dict],
+    label: str,
+    db: str,
+    query_seq: str,
+) -> dict:
+    d = args.out / label / db
+    d.mkdir(parents=True, exist_ok=True)
+    query = args.out / label / "query.fasta"
+    cand = d / "candidates.fa"
+    t0 = time.time()
+    with cand.open("wb") as f:
+        subprocess.run(
+            [
+                str(zafdb_bin),
+                "--passive-io",
+                "extract",
+                str(args.zafdb),
+                db,
+                str(args.out / "msv" / f"{label}.pass"),
+            ],
+            stdout=f,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+    t1 = time.time()
+    with cand.open("rb") as f:
+        n_cand = sum(1 for line in f if line.startswith(b">"))
+    z_value = f"{meta[db]['residues'] / 1e6:.6f}"
+    f3 = "0.02" if len(query_seq) < RNA_SHORT_SEQUENCE_CUTOFF else "0.00001"
+    cmd = [
+        "nhmmer",
+        "-o",
+        "/dev/null",
+        "--noali",
+        "--cpu",
+        str(args.cpu),
+        "-E",
+        "0.001",
+        "--rna",
+        "-A",
+        str(d / "hits.sto"),
+        "--F3",
+        f3,
+        "-Z",
+        z_value,
+    ]
+    if args.strand == "watson":
+        cmd.append("--watson")
+    elif args.strand == "crick":
+        cmd.append("--crick")
+    cmd.extend(
+        [
+            "--tblout",
+            str(d / "hits.tbl"),
+            str(query),
+            str(cand),
+        ]
+    )
+    (d / "command.json").write_text(json.dumps(cmd, indent=2) + "\n")
+    if n_cand == 0:
+        (d / "hits.sto").write_bytes(b"")
+        (d / "hits.tbl").write_text("")
+        (d / "search.log").write_text("0 candidates extracted; skipped nhmmer\n")
+    else:
+        with (d / "search.log").open("w") as f:
+            subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
+    t2 = time.time()
+    if not args.keep_candidates:
+        cand.unlink()
+    result: dict = dict(
+        command=cmd,
+        exit=0,
+        candidates=n_cand,
+        Z=float(z_value),
+        f3=f3,
+        strand=args.strand,
+        extract_seconds=round(t1 - t0, 1),
+        seconds=round(t2 - t1, 1),
+        stockholm_bytes=(d / "hits.sto").stat().st_size,
+    )
+    if args.compare:
+        ref = args.compare / label / db
+        result["tbl_identical"] = tbl_rows(d / "hits.tbl") == tbl_rows(ref / "hits.tbl")
+        result["sto_identical"] = (d / "hits.sto").read_bytes() == (
+            ref / "hits.sto"
+        ).read_bytes()
+    (d / "complete.json").write_text(json.dumps(result, indent=2) + "\n")
+    log(
+        f"done {label} {db}: candidates={n_cand} nhmmer={result['seconds']} s"
+        + (
+            f" identical={result['tbl_identical'] and result['sto_identical']}"
+            if args.compare
+            else ""
+        )
+    )
+    return dict(
+        label=label, db=db, **{k: v for k, v in result.items() if k != "command"}
+    )
+
+
+def assemble_rna_a3ms(out_dir: Path, label: str, query_seq: str, dbs: list[str]) -> dict:
+    """Align nhmmer hits to the query RNA profile and merge AF3 unpaired.a3m."""
+    d = out_dir / label
+    query_fasta = d / "query.fasta"
+    align_profile = d / "align_profile.hmm"
+    subprocess.run(
+        [
+            "hmmbuild",
+            "--informat",
+            "afa",
+            "--rna",
+            str(align_profile),
+            str(query_fasta),
+        ],
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+
+    per_db: dict[str, str] = {}
+    for db in dbs:
+        sto_path = d / db / "hits.sto"
+        if sto_path.stat().st_size == 0:
+            per_db[db] = ""
+            continue
+        max_hits = max(1, AF3_MAX_SEQUENCES.get(db, 10_000) - 1)
+        with sto_path.open("r") as f:
+            raw_a3m = convert_stockholm_to_a3m(
+                f, max_sequences=max_hits, remove_first_row_gaps=False
+            )
+        if not raw_a3m:
+            per_db[db] = ""
+            continue
+        hits_in = d / db / "hits_raw.fa"
+        hits_out = d / db / "hits_aligned.a2m"
+        # hmmalign expects unaligned (gapless) sequences.
+        ungapped = "".join(
+            f">{desc}\n{seq.replace('-', '').replace('.', '')}\n"
+            for desc, seq in parse_a3m_records(raw_a3m)
+        )
+        hits_in.write_text(ungapped)
+        subprocess.run(
+            [
+                "hmmalign",
+                "-o",
+                str(hits_out),
+                "--outformat",
+                "A2M",
+                str(align_profile),
+                str(hits_in),
+            ],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        per_db[db] = hits_out.read_text()
+        hits_in.unlink()
+
+    ordered = [per_db[db] for db in RNA_MERGE_ORDER if db in per_db and per_db[db]]
+    for db in dbs:
+        if db not in RNA_MERGE_ORDER and per_db.get(db):
+            ordered.append(per_db[db])
+    unpaired = merge_a3ms(query_seq, ordered, deduplicate=True)
+    (d / "unpaired.a3m").write_text(unpaired)
+    return {"unpaired_sequences": len(parse_a3m_records(unpaired))}
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Run AF3 protein MSA (and optional pdb_seqres template) search on zafdb."
+        description="Run AF3 protein or RNA MSA (and optional pdb_seqres template) search on zafdb."
     )
     ap.add_argument("--zafdb", type=Path, required=True, help="zafdb store directory")
     ap.add_argument(
@@ -549,36 +730,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--dbs",
-        default=",".join(DBS),
-        help=f"comma-separated zafdb databases to search (default: {','.join(DBS)})",
+        default=None,
+        help="comma-separated zafdb databases to search (default: all standard DBs for the store alphabet)",
     )
     ap.add_argument(
         "--pdb-seqres",
         type=Path,
         default=None,
-        help="pdb_seqres FASTA for AF3 template hmmsearch (requires uniref90 in --dbs)",
+        help="pdb_seqres FASTA for AF3 protein template hmmsearch (requires uniref90 in --dbs)",
     )
     ap.add_argument(
         "--no-a3m",
         action="store_true",
-        help="skip writing unpaired.a3m and paired.a3m",
+        help="skip writing unpaired.a3m (and paired.a3m for protein)",
     )
     ap.add_argument(
         "--max-p",
-        default="0.001",
-        help="MSV P-value cutoff for zafdb prefilter (default: 0.001)",
+        default=None,
+        help="MSV/SSV P-value cutoff for zafdb prefilter (default: 0.001 protein, 0.04 RNA)",
+    )
+    ap.add_argument(
+        "--strand",
+        choices=("both", "watson", "crick"),
+        default="both",
+        help="strand to search for RNA stores (default: both)",
     )
     ap.add_argument(
         "--dom-z",
         action="store_true",
         help="also pass --domZ equal to -Z to jackhmmer (AF3 sharded mode; differs from unsharded jackhmmer tblout)",
     )
-    ap.add_argument("--jobs", type=int, default=2, help="concurrent jackhmmer runs")
+    ap.add_argument("--jobs", type=int, default=2, help="concurrent jackhmmer/nhmmer runs")
     ap.add_argument(
         "--cpu",
         type=int,
         default=0,
-        help="threads per jackhmmer/hmmsearch run (default: CPUs / jobs)",
+        help="threads per jackhmmer/nhmmer/hmmsearch run (default: CPUs / jobs)",
     )
     ap.add_argument(
         "--compare",
@@ -606,15 +793,25 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, ValueError) as e:
         sys.exit(f"error: {e}")
 
-    meta = {
-        d["name"]: d
-        for d in json.loads((args.zafdb / "meta.json").read_text())["databases"]
-    }
-    dbs = [db for db in args.dbs.split(",") if db]
+    store_meta = json.loads((args.zafdb / "meta.json").read_text())
+    is_rna = store_meta.get("alphabet") == RNA_ALPHABET
+    alphabet_flag = "--rna" if is_rna else "--amino"
+    meta = {d["name"]: d for d in store_meta["databases"]}
+    if args.dbs is None:
+        default_dbs = RNA_DBS if is_rna else DBS
+        dbs = [db for db in default_dbs if db in meta]
+        if not dbs:
+            dbs = list(meta.keys())
+    else:
+        dbs = [db for db in args.dbs.split(",") if db]
     for db in dbs:
         if db not in meta:
             sys.exit(f"error: {db} is not in {args.zafdb}")
+    if args.max_p is None:
+        args.max_p = "0.04" if is_rna else "0.001"
     if args.pdb_seqres is not None:
+        if is_rna:
+            sys.exit("error: --pdb-seqres is only supported for protein stores")
         if not args.pdb_seqres.is_file():
             sys.exit(f"error: --pdb-seqres not found: {args.pdb_seqres}")
         if "uniref90" not in dbs:
@@ -629,13 +826,13 @@ def main(argv: list[str] | None = None) -> int:
         (d / "query.fasta").write_text(">query\n" + seq + "\n")
         # hmmbuild --singlemx names the model after the record and ignores -n,
         # so the model is built from a copy named after the label. The name
-        # does not change the model; jackhmmer still reads query.fasta.
+        # does not change the model; jackhmmer/nhmmer still reads query.fasta.
         (d / "model.fasta").write_text(f">{label}\n" + seq + "\n")
         subprocess.run(
             [
                 "hmmbuild",
                 "--singlemx",
-                "--amino",
+                alphabet_flag,
                 str(d / "query.hmm"),
                 str(d / "model.fasta"),
             ],
@@ -648,8 +845,8 @@ def main(argv: list[str] | None = None) -> int:
     msv_seconds = 0.0
 
     # CPU mode scores all queries in one pass. GPU mode runs one pass per
-    # query (longest first) so each query's CPU jackhmmer runs overlap the
-    # next query's GPU scan.
+    # query (longest first) so each query's CPU searches overlap the next
+    # query's GPU scan.
     by_length = sorted(labels, key=lambda label: -len(seqs_by_label[label]))
     passes = [[label] for label in by_length] if args.gpu else [labels]
 
@@ -660,34 +857,49 @@ def main(argv: list[str] | None = None) -> int:
                 f"msv: {', '.join(group)} over {', '.join(dbs)}{' (GPU)' if args.gpu else ''}"
             )
             t0 = time.time()
+            msv_cmd = [
+                str(zafdb_bin),
+                "--passive-io",
+                "msv",
+                "--db",
+                str(args.zafdb),
+                "--out",
+                str(args.out / "msv"),
+                "--max-p",
+                args.max_p,
+                "--dbs",
+                str(mask),
+            ]
+            if is_rna and args.strand != "both":
+                msv_cmd.extend(["--strand", args.strand])
+            if args.gpu:
+                msv_cmd.extend(["--gpu", "--gpu-cpu-threads", "0"])
+            msv_cmd.extend(str(args.out / label / "query.hmm") for label in group)
             with (args.out / "msv.log").open("a") as f:
-                subprocess.run(
-                    [
-                        str(zafdb_bin),
-                        "--passive-io",
-                        "msv",
-                        "--db",
-                        str(args.zafdb),
-                        "--out",
-                        str(args.out / "msv"),
-                        "--max-p",
-                        args.max_p,
-                        "--dbs",
-                        str(mask),
-                    ]
-                    + (["--gpu", "--gpu-cpu-threads", "0"] if args.gpu else [])
-                    + [str(args.out / label / "query.hmm") for label in group],
-                    stderr=f,
-                    check=True,
-                )
+                subprocess.run(msv_cmd, stderr=f, check=True)
             elapsed = time.time() - t0
             msv_seconds += elapsed
             log(f"msv: {elapsed:.0f} s")
-            futures += [
-                ex.submit(search_db, args, zafdb_bin, meta, label, db)
-                for label in group
-                for db in dbs
-            ]
+            if is_rna:
+                futures += [
+                    ex.submit(
+                        search_db_rna,
+                        args,
+                        zafdb_bin,
+                        meta,
+                        label,
+                        db,
+                        seqs_by_label[label],
+                    )
+                    for label in group
+                    for db in dbs
+                ]
+            else:
+                futures += [
+                    ex.submit(search_db, args, zafdb_bin, meta, label, db)
+                    for label in group
+                    for db in dbs
+                ]
         results = [f.result() for f in futures]
 
         template_results: list[dict] = []
@@ -707,12 +919,18 @@ def main(argv: list[str] | None = None) -> int:
     a3m_summary: dict[str, dict] = {}
     if not args.no_a3m:
         for label in labels:
-            a3m_summary[label] = assemble_a3ms(
-                args.out, label, seqs_by_label[label], dbs
-            )
+            if is_rna:
+                a3m_summary[label] = assemble_rna_a3ms(
+                    args.out, label, seqs_by_label[label], dbs
+                )
+            else:
+                a3m_summary[label] = assemble_a3ms(
+                    args.out, label, seqs_by_label[label], dbs
+                )
 
     total = time.time() - t_start
     summary: dict = dict(
+        alphabet="rna" if is_rna else "amino",
         msv_seconds=round(msv_seconds, 1),
         total_seconds=round(total, 1),
         gpu=args.gpu,
@@ -722,6 +940,8 @@ def main(argv: list[str] | None = None) -> int:
         dom_z=args.dom_z,
         searches=results,
     )
+    if is_rna:
+        summary["strand"] = args.strand
     if template_results:
         summary["templates"] = template_results
     if a3m_summary:

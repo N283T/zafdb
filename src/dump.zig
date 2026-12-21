@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const Io = std.Io;
-const alphabet = @import("alphabet.zig");
 const codec = @import("codec.zig");
 const store_mod = @import("store.zig");
 const zstd = @import("zstd.zig");
@@ -12,15 +11,27 @@ const Mapped = @import("mapped.zig").Mapped;
 const readAllAt = @import("mapped.zig").readAllAt;
 
 const SeqCache = struct {
-    /// Map unique seq id -> index into `seqs` (or `none`).
+    /// Map unique seq id -> index into `offs` (or `none`).
     id_to_idx: []u32,
-    seqs: [][]u8,
+    offs: []u64,
+    data: []u8,
+    use_page_alloc: bool,
 
     const none: u32 = std.math.maxInt(u32);
 
+    fn slice(self: *const SeqCache, slot: u32) []const u8 {
+        return self.data[@intCast(self.offs[slot])..@intCast(self.offs[slot + 1])];
+    }
+
     fn deinit(self: *SeqCache, gpa: std.mem.Allocator) void {
-        for (self.seqs) |s| if (s.len > 0) gpa.free(s);
-        gpa.free(self.seqs);
+        if (self.data.len > 0) {
+            if (self.use_page_alloc) {
+                std.heap.page_allocator.free(self.data);
+            } else {
+                gpa.free(self.data);
+            }
+        }
+        gpa.free(self.offs);
         gpa.free(self.id_to_idx);
     }
 };
@@ -67,19 +78,22 @@ const FetchWorker = struct {
                 if (slot == SeqCache.none) continue;
                 const s = raw_buf.items[starts.items[local]..starts.items[local + 1]];
                 if (s.len > 0) {
-                    const copy = try self.gpa.alloc(u8, s.len);
-                    @memcpy(copy, s);
-                    self.cache.seqs[slot] = copy;
+                    const dst_s: usize = @intCast(self.cache.offs[slot]);
+                    const dst_e: usize = @intCast(self.cache.offs[slot + 1]);
+                    std.debug.assert(dst_e - dst_s == s.len);
+                    @memcpy(self.cache.data[dst_s..dst_e], s);
                 }
             }
         }
     }
 };
 
-fn prefetchPassingSeqs(
+fn prefetchRangeSeqs(
     gpa: std.mem.Allocator,
     db: *const Db,
-    filter: *const std.DynamicBitSetUnmanaged,
+    r0: usize,
+    r1: usize,
+    filter: ?*const std.DynamicBitSetUnmanaged,
     threads: usize,
 ) !SeqCache {
     const n_unique = db.seq.n_unique;
@@ -89,26 +103,72 @@ fn prefetchPassingSeqs(
     @memset(id_to_idx, SeqCache.none);
 
     var n_needed: u32 = 0;
-    for (0..db.n_records) |r| {
+    for (r0..r1) |r| {
         const id = std.mem.readInt(u32, db.ids.bytes[r * 4 ..][0..4], .little);
-        if (id >= filter.bit_length or !filter.isSet(id)) continue;
+        if (filter) |f| if (id >= f.bit_length or !f.isSet(id)) continue;
         if (id_to_idx[id] == SeqCache.none) {
             id_to_idx[id] = n_needed;
             n_needed += 1;
         }
     }
 
-    const seqs = try gpa.alloc([]u8, n_needed);
-    var own_seqs = true;
-    errdefer if (own_seqs) gpa.free(seqs);
-    @memset(seqs, &.{});
+    const offs = try gpa.alloc(u64, @as(usize, n_needed) + 1);
+    var own_offs = true;
+    errdefer if (own_offs) gpa.free(offs);
+    @memset(offs, 0);
 
-    var cache: SeqCache = .{ .id_to_idx = id_to_idx, .seqs = seqs };
+    if (n_needed > 0) {
+        if (db.seq.seq_order == .source) {
+            for (0..n_unique) |id| {
+                const slot = id_to_idx[id];
+                if (slot != SeqCache.none) {
+                    offs[@as(usize, slot) + 1] = db.seq.off.u64At(id + 1) - db.seq.off.u64At(id);
+                }
+            }
+        } else {
+            const n_runs = db.seq.runCount();
+            for (0..n_runs) |ri| {
+                const run = db.seq.runAt(ri);
+                const id0: usize = @intCast(db.seq.run_id_starts[ri]);
+                const id1: usize = @intCast(db.seq.run_id_starts[ri + 1]);
+                for (id0..id1) |id| {
+                    const slot = id_to_idx[id];
+                    if (slot != SeqCache.none) {
+                        offs[@as(usize, slot) + 1] = run.len;
+                    }
+                }
+            }
+        }
+        var acc: u64 = 0;
+        for (1..@as(usize, n_needed) + 1) |i| {
+            acc += offs[i];
+            offs[i] = acc;
+        }
+    }
+
+    const total_bytes: usize = @intCast(offs[n_needed]);
+    const use_page_alloc = total_bytes >= (64 << 20);
+    const data: []u8 = if (total_bytes > 0)
+        if (use_page_alloc) try std.heap.page_allocator.alloc(u8, total_bytes) else try gpa.alloc(u8, total_bytes)
+    else
+        &.{};
+    var own_data = true;
+    errdefer if (own_data and data.len > 0) {
+        if (use_page_alloc) std.heap.page_allocator.free(data) else gpa.free(data);
+    };
+
+    var cache: SeqCache = .{
+        .id_to_idx = id_to_idx,
+        .offs = offs,
+        .data = data,
+        .use_page_alloc = use_page_alloc,
+    };
     own_idx = false;
-    own_seqs = false;
+    own_offs = false;
+    own_data = false;
     errdefer cache.deinit(gpa);
 
-    if (n_needed == 0) return cache;
+    if (n_needed == 0 or total_bytes == 0) return cache;
 
     const n_chunks = db.seq.chunkCount();
     var needed_chunks: std.ArrayList(usize) = .empty;
@@ -279,7 +339,7 @@ const Db = struct {
             var codes: []const u8 = undefined;
             if (seq_cache) |sc| {
                 const slot = sc.id_to_idx[id];
-                codes = sc.seqs[slot];
+                codes = sc.slice(slot);
             } else if (self.seq.seq_codec == .raw) {
                 const info = self.seq.seqInfo(id);
                 codes = self.seq.res_mmap.bytes[@intCast(info.start)..@intCast(info.end)];
@@ -300,7 +360,7 @@ const Db = struct {
 
             while (codes.len > 0) {
                 const n = @min(codes.len, text.len);
-                for (codes[0..n], text[0..n]) |c, *t| t.* = alphabet.decode(c);
+                for (codes[0..n], text[0..n]) |c, *t| t.* = self.seq.alphabet_kind.decode(c);
                 try out.writeAll(text[0..n]);
                 codes = codes[n..];
             }
@@ -315,7 +375,26 @@ const Db = struct {
 pub fn dump(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, name: []const u8, out: *Io.Writer) !u64 {
     var db = try Db.open(gpa, io, dir_path, name);
     defer db.close(gpa);
-    return db.writeRange(gpa, 0, db.n_records, null, null, out);
+    if (db.seq.seq_codec == .raw) {
+        return db.writeRange(gpa, 0, db.n_records, null, null, out);
+    }
+    const db_entry = db.seq.dbEntry(name).?;
+    const max_batch_bytes: u64 = 16 << 30;
+    const recs_per_batch: usize = if (db_entry.residues <= max_batch_bytes)
+        db.n_records
+    else
+        @max(1, @as(usize, @intCast((max_batch_bytes * @as(u128, db.n_records)) / db_entry.residues)));
+    const threads = try std.Thread.getCpuCount();
+    var total_written: u64 = 0;
+    var r0: usize = 0;
+    while (r0 < db.n_records) {
+        const r1 = @min(db.n_records, r0 + recs_per_batch);
+        var cache = try prefetchRangeSeqs(gpa, &db, r0, r1, null, threads);
+        defer cache.deinit(gpa);
+        total_written += try db.writeRange(gpa, r0, r1, null, &cache, out);
+        r0 = r1;
+    }
+    return total_written;
 }
 
 const Part = struct {
@@ -344,7 +423,7 @@ pub fn extract(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, name: []con
     defer db.close(gpa);
 
     var cache_opt: ?SeqCache = if (db.seq.seq_codec != .raw)
-        try prefetchPassingSeqs(gpa, &db, filter, threads)
+        try prefetchRangeSeqs(gpa, &db, 0, db.n_records, filter, threads)
     else
         null;
     defer if (cache_opt) |*c| c.deinit(gpa);

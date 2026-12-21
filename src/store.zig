@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const alphabet = @import("alphabet.zig");
 const Mapped = @import("mapped.zig").Mapped;
 const codec = @import("codec.zig");
 const zstd = @import("zstd.zig");
@@ -87,6 +88,7 @@ pub const SeqStore = struct {
     dir: Io.Dir,
     io: Io,
     n_unique: usize,
+    alphabet_kind: alphabet.Kind = .amino,
     seq_order: SeqOrder,
     seq_codec: SeqCodec,
 
@@ -123,11 +125,13 @@ pub const SeqStore = struct {
         errdefer parsed.deinit();
 
         const m = parsed.value;
+        const alpha_kind = try alphabet.Kind.fromSymbols(m.alphabet);
         var st: SeqStore = .{
             .parsed_meta = parsed,
             .dir = dir,
             .io = io,
             .n_unique = @intCast(m.unique_sequences),
+            .alphabet_kind = alpha_kind,
             .seq_order = m.seq_order,
             .seq_codec = m.seq_codec,
         };

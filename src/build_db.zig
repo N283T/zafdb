@@ -14,6 +14,7 @@ pub const Input = struct { name: []const u8, path: []const u8 };
 pub const Options = struct {
     out_dir: []const u8,
     inputs: []const Input,
+    alphabet_kind: alphabet.Kind = .amino,
     capacity_log2: u6 = 31,
     read_buffer_bytes: usize = 16 << 20,
     progress_every_bytes: u64 = 8 << 30,
@@ -87,7 +88,7 @@ pub const DbStats = struct {
     duplicate_within: u64 = 0,
     distinct_sequences: u64 = 0,
     ignored_bytes: u64 = 0,
-    residue_counts: [alphabet.symbols.len]u64 = @splat(0),
+    residue_counts: [alphabet.max_codes]u64 = @splat(0),
     seconds: f64 = 0,
 };
 
@@ -200,7 +201,7 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
         try hdroff.writeInt(u64, 0);
 
         var sink: DbSink = .{ .table = &table, .res = res, .off = off, .ids = ids, .hdr = hdr, .hdroff = hdroff, .stats = st, .bit = st.bit };
-        var scanner = fasta.Scanner.init(gpa);
+        var scanner = fasta.Scanner.initWithAlphabet(gpa, opts.alphabet_kind);
         defer scanner.deinit();
 
         try log.print("[{s}] {s} ({d:.1} GB)\n", .{ input.name, input.path, gb(st.file_bytes) });
@@ -256,7 +257,7 @@ pub fn build(gpa: std.mem.Allocator, big: std.mem.Allocator, io: Io, opts: Optio
         mask_open = false;
         try mask_file.close(gpa, io);
     }
-    try writeMeta(gpa, io, dir, &table, stats, unique_residues, seconds(io, t_all), opts.capacity_log2);
+    try writeMeta(gpa, io, dir, &table, stats, unique_residues, seconds(io, t_all), opts.capacity_log2, opts.alphabet_kind);
     try log.print("unique sequences={d} unique residues={d}\n", .{ table.ids(), unique_residues });
     try log.flush();
 }
@@ -307,7 +308,7 @@ const Meta = struct {
     mask_groups: []const MaskGroup,
 };
 
-fn writeMeta(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, table: *const SeqTable, stats: []const DbStats, unique_residues: u64, total_seconds: f64, capacity_log2: u6) !void {
+fn writeMeta(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, table: *const SeqTable, stats: []const DbStats, unique_residues: u64, total_seconds: f64, capacity_log2: u6, kind: alphabet.Kind) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -330,10 +331,12 @@ fn writeMeta(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, table: *const SeqTable
     const dbs = try arena.alloc(DbMeta, stats.len);
     for (stats, dbs) |s, *d| {
         scanned += s.residues;
+        const syms = kind.symbols();
+        const k = kind.canonicalCount();
         var nc: std.ArrayList(ResidueCount) = .empty;
-        for (s.residue_counts, 0..) |count, code| {
-            if (code < 20 or count == 0) continue;
-            try nc.append(arena, .{ .symbol = alphabet.symbols[code .. code + 1], .count = count });
+        for (s.residue_counts[0..syms.len], 0..) |count, code| {
+            if (code < k or count == 0) continue;
+            try nc.append(arena, .{ .symbol = syms[code .. code + 1], .count = count });
         }
         d.* = .{
             .name = s.name,
@@ -356,6 +359,7 @@ fn writeMeta(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, table: *const SeqTable
     }
 
     const meta: Meta = .{
+        .alphabet = kind.symbols(),
         .capacity_log2 = capacity_log2,
         .unique_sequences = table.ids(),
         .unique_residues = unique_residues,

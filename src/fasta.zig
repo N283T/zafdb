@@ -12,6 +12,7 @@ pub const Error = error{ InvalidByte, OutOfMemory };
 
 pub const Scanner = struct {
     gpa: std.mem.Allocator,
+    kind: alphabet.Kind = .amino,
     state: State = .start,
     line_start: bool = true,
     seq: std.ArrayList(u8) = .empty,
@@ -19,7 +20,7 @@ pub const Scanner = struct {
     offset: u64 = 0,
     records: u64 = 0,
     /// Count of each residue code over all sequences.
-    code_counts: [alphabet.symbols.len]u64 = @splat(0),
+    code_counts: [alphabet.max_codes]u64 = @splat(0),
     ignored_bytes: u64 = 0,
     /// Set when `feed` returns `error.InvalidByte`.
     bad_byte: u8 = 0,
@@ -28,7 +29,11 @@ pub const Scanner = struct {
     const State = enum { start, header, seq };
 
     pub fn init(gpa: std.mem.Allocator) Scanner {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .kind = .amino };
+    }
+
+    pub fn initWithAlphabet(gpa: std.mem.Allocator, kind: alphabet.Kind) Scanner {
+        return .{ .gpa = gpa, .kind = kind };
     }
 
     pub fn deinit(self: *Scanner) void {
@@ -90,10 +95,12 @@ pub const Scanner = struct {
     fn digitize(self: *Scanner, line: []const u8, base: usize) Error!void {
         try self.seq.ensureUnusedCapacity(self.gpa, line.len);
         const out = self.seq.unusedCapacitySlice();
+        const map = self.kind.mapTable();
+        const n_syms = self.kind.symbols().len;
         var n: usize = 0;
         for (line, 0..) |c, k| {
-            const code = alphabet.map[c];
-            if (code < alphabet.symbols.len) {
+            const code = map[c];
+            if (code < n_syms) {
                 out[n] = code;
                 n += 1;
                 self.code_counts[code] += 1;
@@ -201,4 +208,30 @@ test "carriage return in a header is rejected" {
     var scanner = Scanner.init(std.testing.allocator);
     defer scanner.deinit();
     try std.testing.expectError(error.InvalidByte, scanner.feed(">a\r\nACD\n", &sink));
+}
+
+test "rna scanner normalizes T->U, X->N, I->A" {
+    const RnaSink = struct {
+        gpa: std.mem.Allocator,
+        seqs: std.ArrayList([]u8) = .empty,
+        fn headerPart(_: *@This(), _: []const u8) !void {}
+        fn endHeader(_: *@This()) !void {}
+        fn endRecord(self: *@This(), seq: []const u8) !void {
+            const text = try self.gpa.alloc(u8, seq.len);
+            for (seq, text) |code, *t| t.* = alphabet.Kind.rna.decode(code);
+            try self.seqs.append(self.gpa, text);
+        }
+        fn deinit(self: *@This()) void {
+            for (self.seqs.items) |s| self.gpa.free(s);
+            self.seqs.deinit(self.gpa);
+        }
+    };
+    var sink: RnaSink = .{ .gpa = std.testing.allocator };
+    defer sink.deinit();
+    var scanner = Scanner.initWithAlphabet(std.testing.allocator, .rna);
+    defer scanner.deinit();
+    try scanner.feed(">r1\nacgtuXI-.\n", &sink);
+    try scanner.finish(&sink);
+    try std.testing.expectEqual(@as(usize, 1), sink.seqs.items.len);
+    try std.testing.expectEqualStrings("ACGUUNA--", sink.seqs.items[0]);
 }
