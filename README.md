@@ -30,8 +30,11 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
 
 ## Commands
 
-- `zafdb build` — merge protein FASTA databases into one store of unique
+- `zafdb build` — merge protein FASTA databases into one v0 store of unique
   sequences with headers and database membership ([docs/format.md](docs/format.md)).
+- `zafdb compact` — convert a v0 store into a searchable compressed v1 store
+  (`(mask, length, middle)` sorted, zstd-1 or base20 sequences, block-compressed
+  headers with automatic MGnify `mgyp` codec; 275 GiB → 106 GiB on AF3 v3.0).
 - `zafdb info` — summarize a store's `meta.json` (`--json` prints raw JSON).
 - `zafdb msv` — multithreaded, multi-query MSV scan; writes the ids of
   passing sequences per query. `--dbs` accepts comma-separated database names
@@ -129,3 +132,16 @@ Full AF3 v3.0 store (`922,207,758` unique sequences, `214.76 G` residues; `262.3
 | `msv`, all four databases, three queries, one pass (CPU, 30 cores) | 132.8 s (855.4 Gcells/s; 28.77 Gcells/s per core) |
 | `msv --gpu --gpu-cpu-threads 0`, all four databases, three queries (`cells=1e9` / `4e9`) | 193.6 s (586.8 Gcells/s) / **134.4 s (845.2 Gcells/s)**, 0 retries |
 | `msv --gpu` (default: 29 CPU + GPU), all four databases, three queries (`cells=1e9` / `4e9`) | 79.6 s (1428.0 Gcells/s) / **68.6 s (1656.0 Gcells/s)**, 0 retries, GPU took 443/880 chunks |
+
+### v1 searchable compressed store (`zafdb compact`, same M5 Ultra & queries)
+
+All four databases' extracted candidate FASTAs (`1,529,787` records for `1ash_A`) matched v0 byte-for-byte. For reference, Google DeepMind's official `.fa.zst` distribution for these four protein databases totals `161.2 GB` (not directly searchable).
+
+| Variant | `seq.res` | Total store | vs v0 (`275 GiB`) | `small_bfd` GPU | Full 4-DB GPU | Full 4-DB Hybrid (GPU+29 CPU) |
+|---|---:|---:|---:|---:|---:|---:|
+| `v0` (`source/raw`) | `200 GiB` (`8.000 b/r`) | `275 GiB` (`295.4 GB`) | `100%` | `18.2 s` (`487 Gcells/s`) | `134.4 s` (`845 Gcells/s`) | `68.6 s` (`1656 Gcells/s`) |
+| `v1` (`mask_len/base20`) | `108.5 GiB` (`4.352 b/r`) | `122 GiB` (`130.7 GB`) | `-55.8%` | — | — | `72.6 s` (`1565 Gcells/s`) |
+| `v1` (`mask_len/zstd-1`) | `99.1 GiB` (`3.963 b/r`) | `113 GiB` (`121.5 GB`) | `-58.9%` | **`7.7 s` (`1150 Gcells/s`)** | **`101.1 s` (`1124 Gcells/s`)** | **`63.5 s` (`1788 Gcells/s`)** |
+| `v1` (`mask_len+mid/zstd-1`, default) | **`93.1 GiB` (`3.722 b/r`)** | **`106 GiB` (`113.8 GB`)** | **`-61.5%`** | — | `102.7 s` (`1106 Gcells/s`) | `65.4 s` (`1737 Gcells/s`) |
+
+Header + offset compression in v1 (`hdr_level=9`, `hdr_block_recs=16384`): `68.06 GB` → `9.58 GB` (`-85.9%`: `uniprot` `4.25 GB` / 15.2%, `uniref90` `3.41 GB` / 18.7%, `small_bfd` `0.44 GB` / 35.6%, `mgnify` `mgyp` `1.48 GB` / 12.2%). Sequence metadata (`seq.off` + `seq.mask`): `8.30 GB` → `753 KB`. Extract times on v1 (`1ash_A`): `uniprot` 5.0 s, `uniref90` 3.3 s, `small_bfd` 1.8 s, `mgnify` 11.2 s (faster than v0's 14.0 s).
