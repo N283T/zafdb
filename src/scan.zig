@@ -14,7 +14,7 @@ const viterbi = @import("viterbi.zig");
 const zstd = @import("zstd.zig");
 const Mapped = @import("mapped.zig").Mapped;
 
-const has_metal = builtin.os.tag == .macos;
+const has_metal = builtin.os.tag == .macos or (builtin.os.tag == .linux and builtin.link_libc);
 const gpu_scan = if (has_metal) @import("gpu_scan.zig") else struct {
     pub const Result = struct {
         residues: u64 = 0,
@@ -784,7 +784,7 @@ test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
     try std.testing.expectEqual(@as(u64, 1), n_ext);
     try std.testing.expectEqualStrings(">shared\n" ++ query ++ "AAAA\n", ext_out.written());
 
-    // On macOS, verify GPU scan produces the exact same pass bytes as CPU scan.
+    // On macOS (Metal) or Linux (CUDA), verify GPU scan produces the exact same pass bytes as CPU scan.
     if (has_metal) {
         const out_gpu = try std.fmt.allocPrint(gpa, "{s}/out_gpu", .{root});
         defer gpa.free(out_gpu);

@@ -12,8 +12,10 @@
 //! precomputed tables, so the GPU only does integer work.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
-const metal = @import("metal.zig");
+const is_cuda = builtin.os.tag == .linux;
+const metal = if (is_cuda) @import("cuda.zig") else @import("metal.zig");
 const msv = @import("msv.zig");
 const store_mod = @import("store.zig");
 const viterbi = @import("viterbi.zig");
@@ -40,12 +42,13 @@ test "group width grows with the model" {
     try std.testing.expectEqual(@as(usize, 32), groupWidth(2000));
 }
 
-/// Metal sources: one SIMD-group per target, and groups of W lanes per
+/// GPU sources: one SIMD-group/warp per target, and groups of W lanes per
 /// target for short models. CELLS (and W) are defined per query.
-const kernel_full = @embedFile("msv.metal");
-const kernel_grouped = @embedFile("msv_grouped.metal");
-const ssv_kernel_full = @embedFile("ssv.metal");
-const ssv_kernel_grouped = @embedFile("ssv_grouped.metal");
+const kernel_full = if (is_cuda) @embedFile("msv.cu") else @embedFile("msv.metal");
+const kernel_grouped = if (is_cuda) @embedFile("msv_grouped.cu") else @embedFile("msv_grouped.metal");
+const ssv_kernel_full = if (is_cuda) @embedFile("ssv.cu") else @embedFile("ssv.metal");
+const ssv_kernel_grouped = if (is_cuda) @embedFile("ssv_grouped.cu") else @embedFile("ssv_grouped.metal");
+const dpt_name = if (is_cuda) "unsigned short" else "ushort";
 
 const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
 const SsvParams = extern struct { first: u32, n: u32, stride: u32, bias: u32, xb: u32, thresh: u32 };
@@ -78,7 +81,7 @@ const Kernel = struct {
         else
             (if (w == simd_width) kernel_full else kernel_grouped);
         const entry = if (is_rna) "ssv" else "msv";
-        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT ushort\n{s}", .{ w, cells, tg_costs, tpl }, 0);
+        const src = try std.fmt.allocPrintSentinel(gpa, "#define W {d}\n#define CELLS {d}\n#define TG_COSTS {d}\n#define DPT {s}\n{s}", .{ w, cells, tg_costs, dpt_name, tpl }, 0);
         defer gpa.free(src);
         var pipeline = try dev.pipeline(src, entry, log);
         errdefer pipeline.deinit();
@@ -591,6 +594,10 @@ const State = struct {
                     }
                     return e;
                 };
+                if (comptime is_cuda) {
+                    try self.dev.download(&self.out, count * 2);
+                    try self.dev.download(&self.out_long, count * 2);
+                }
                 break;
             }
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));
@@ -721,6 +728,9 @@ const State = struct {
                     }
                     return e;
                 };
+                if (comptime is_cuda) {
+                    try self.dev.download(&self.out, count * 8);
+                }
                 break;
             }
             self.result.gpu_seconds += secondsBetween(g0, Io.Clock.awake.now(io));

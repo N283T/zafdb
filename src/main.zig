@@ -58,7 +58,7 @@ const usage =
     \\  --threads N   Worker threads (default: all CPUs)
     \\  --dbs SPEC    Databases to score: comma-separated names (e.g. uniprot,uniref90)
     \\                or integer bitmask (decimal or 0x...)
-    \\  --gpu         Also score on the GPU (Metal, macOS); GPU and CPU workers
+    \\  --gpu         Also score on the GPU (Metal on macOS, CUDA on Linux); GPU and CPU workers
     \\                share the work
     \\  --gpu-cpu-threads N  CPU workers alongside the GPU (default: CPUs - 1;
     \\                0 for GPU only)
@@ -354,5 +354,5 @@ test {
     _ = @import("zstd.zig");
     _ = @import("meta.zig");
     _ = @import("scan.zig");
-    if (builtin.os.tag == .macos) _ = @import("gpu_scan.zig");
+    if (builtin.os.tag == .macos or (builtin.os.tag == .linux and builtin.link_libc)) _ = @import("gpu_scan.zig");
 }

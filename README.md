@@ -9,8 +9,8 @@ NT-RNA) for every query, re-reading hundreds of gigabytes of text FASTA each
 time, and spends most of that time in HMMER's MSV/SSV filter. zafdb merges the
 databases into one compressed binary store per alphabet, runs the MSV/SSV
 filter itself over all databases and queries in one pass (on CPU, Metal GPU,
-or both), and hands only the candidates to `jackhmmer`/`nhmmer` with `-Z` set
-to the original database size.
+CUDA GPU, or both), and hands only the candidates to `jackhmmer`/`nhmmer` with
+`-Z` set to the original database size.
 
 ## How it stays identical to the full search
 
@@ -57,7 +57,9 @@ runs in all 12 cases, with `--max-p` 0.001 and 0.005 (`tools/af3_search.py
   Stage 2 16-bit Viterbi (RNA, `--strand both|watson|crick`, `--vit-p P`) scan;
   writes the ids of passing sequences per query. `--dbs` accepts
   comma-separated database names (e.g. `uniprot,uniref90` or `rfam,rnacentral`)
-  or an integer bitmask. `--gpu` scans on the Metal GPU (`--gpu-cpu-threads N`
+  or an integer bitmask. `--gpu` scans on the Metal GPU (macOS) or NVIDIA CUDA
+  GPU (Linux, zero compile-time SDK dependency via `dlopen` of `libcuda.so.1` +
+  `libnvrtc.so` + PTX disk cache under `~/.cache/zafdb`; `--gpu-cpu-threads N`
   adds CPU workers, default `CPUs - 1`; `0` for GPU only).
 - `zafdb extract` — write a database's records whose sequence passed, as FASTA.
 - `zafdb dump` — reconstruct one database as FASTA (batched parallel chunk
