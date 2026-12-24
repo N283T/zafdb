@@ -12,6 +12,13 @@ version: "0.1.0"
 date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/N283T/zafdb"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25596520"
+    description: "Zenodo archive for v0.1.0"
+  - type: doi
+    value: "10.5281/zenodo.25596519"
+    description: "Zenodo concept DOI (always resolves to the latest release)"
 keywords:
   - alphafold3
   - bioinformatics
