@@ -1,5 +1,7 @@
 # zafdb
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25596520.svg)](https://doi.org/10.5281/zenodo.25596520)
+
 Zig tools to speed up the AlphaFold 3 protein and RNA MSA (and protein
 template) search pipeline.
 
