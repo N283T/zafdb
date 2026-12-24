@@ -788,19 +788,25 @@ test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
     if (has_metal) {
         const out_gpu = try std.fmt.allocPrint(gpa, "{s}/out_gpu", .{root});
         defer gpa.free(out_gpu);
-        try run(gpa, io, .{
+        var gpu_ok = true;
+        run(gpa, io, .{
             .db_dir = store,
             .out_dir = out_gpu,
             .hmm_paths = &.{hmm_path},
             .max_p = 1e-3,
             .gpu = true,
             .cpu_with_gpu = 0,
-        }, &discard.writer);
-        const gpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_gpu});
-        defer gpa.free(gpu_pass_path);
-        const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
-        defer gpa.free(gpu_pass);
-        try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+        }, &discard.writer) catch |err| switch (err) {
+            error.NoMetalDevice => gpu_ok = false,
+            else => return err,
+        };
+        if (gpu_ok) {
+            const gpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_gpu});
+            defer gpa.free(gpu_pass_path);
+            const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
+            defer gpa.free(gpu_pass);
+            try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+        }
     }
 
     // Verify compact -> v1 (base20 + mask_len, and zstd + mask_len if libzstd present)
@@ -844,14 +850,20 @@ test "build, dump, msv (CPU and GPU), and extract agree end-to-end" {
             if (has_metal) {
                 const out_v1_gpu = try std.fmt.allocPrint(gpa, "{s}/out_gpu_{t}_{t}", .{ root, cfg.order, cfg.codec });
                 defer gpa.free(out_v1_gpu);
-                try run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer);
-                const v1_cpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_pass_path, gpa, .limited(1 << 20));
-                defer gpa.free(v1_cpu_p);
-                const v1_gpu_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_v1_gpu});
-                defer gpa.free(v1_gpu_path);
-                const v1_gpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_gpu_path, gpa, .limited(1 << 20));
-                defer gpa.free(v1_gpu_p);
-                try std.testing.expectEqualSlices(u8, v1_cpu_p, v1_gpu_p);
+                var gpu_ok = true;
+                run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer) catch |err| switch (err) {
+                    error.NoMetalDevice => gpu_ok = false,
+                    else => return err,
+                };
+                if (gpu_ok) {
+                    const v1_cpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_pass_path, gpa, .limited(1 << 20));
+                    defer gpa.free(v1_cpu_p);
+                    const v1_gpu_path = try std.fmt.allocPrint(gpa, "{s}/qtest.pass", .{out_v1_gpu});
+                    defer gpa.free(v1_gpu_path);
+                    const v1_gpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_gpu_path, gpa, .limited(1 << 20));
+                    defer gpa.free(v1_gpu_p);
+                    try std.testing.expectEqualSlices(u8, v1_cpu_p, v1_gpu_p);
+                }
             }
         }
     }
@@ -952,12 +964,18 @@ test "RNA build, dump, SSV (CPU and GPU, both strands), compact, and extract agr
         if (has_metal) {
             const out_gpu = try std.fmt.allocPrint(gpa, "{s}/rna_gpu_{t}_{d}", .{ root, tc.strand, @as(u32, @intFromFloat(tc.vit_p * 1000)) });
             defer gpa.free(out_gpu);
-            try run(gpa, io, .{ .db_dir = store, .out_dir = out_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .vit_p = tc.vit_p, .strand = tc.strand, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer);
-            const gpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/rnatest.pass", .{out_gpu});
-            defer gpa.free(gpu_pass_path);
-            const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
-            defer gpa.free(gpu_pass);
-            try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+            var gpu_ok = true;
+            run(gpa, io, .{ .db_dir = store, .out_dir = out_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .vit_p = tc.vit_p, .strand = tc.strand, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer) catch |err| switch (err) {
+                error.NoMetalDevice => gpu_ok = false,
+                else => return err,
+            };
+            if (gpu_ok) {
+                const gpu_pass_path = try std.fmt.allocPrint(gpa, "{s}/rnatest.pass", .{out_gpu});
+                defer gpa.free(gpu_pass_path);
+                const gpu_pass = try Io.Dir.cwd().readFileAlloc(io, gpu_pass_path, gpa, .limited(1 << 20));
+                defer gpa.free(gpu_pass);
+                try std.testing.expectEqualSlices(u8, cpu_pass, gpu_pass);
+            }
         }
     }
 
@@ -991,12 +1009,18 @@ test "RNA build, dump, SSV (CPU and GPU, both strands), compact, and extract agr
         if (has_metal) {
             const out_v1_gpu = try std.fmt.allocPrint(gpa, "{s}/rna_v1_gpu", .{root});
             defer gpa.free(out_v1_gpu);
-            try run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .strand = .both, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer);
-            const v1_gpu_path = try std.fmt.allocPrint(gpa, "{s}/rnatest.pass", .{out_v1_gpu});
-            defer gpa.free(v1_gpu_path);
-            const v1_gpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_gpu_path, gpa, .limited(1 << 20));
-            defer gpa.free(v1_gpu_p);
-            try std.testing.expectEqualSlices(u8, v1_cpu_p, v1_gpu_p);
+            var gpu_ok = true;
+            run(gpa, io, .{ .db_dir = v1_dir, .out_dir = out_v1_gpu, .hmm_paths = &.{hmm_path}, .max_p = 1e-3, .strand = .both, .gpu = true, .cpu_with_gpu = 0 }, &discard.writer) catch |err| switch (err) {
+                error.NoMetalDevice => gpu_ok = false,
+                else => return err,
+            };
+            if (gpu_ok) {
+                const v1_gpu_path = try std.fmt.allocPrint(gpa, "{s}/rnatest.pass", .{out_v1_gpu});
+                defer gpa.free(v1_gpu_path);
+                const v1_gpu_p = try Io.Dir.cwd().readFileAlloc(io, v1_gpu_path, gpa, .limited(1 << 20));
+                defer gpa.free(v1_gpu_p);
+                try std.testing.expectEqualSlices(u8, v1_cpu_p, v1_gpu_p);
+            }
         }
     }
 }

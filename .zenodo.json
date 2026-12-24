@@ -1,0 +1,24 @@
+{
+  "title": "zafdb",
+  "description": "<p>Pure-Zig acceleration of AlphaFold 3 protein and RNA MSA/template search (compressed v1 sequence stores, 8-bit MSV/SSV and Stage 2 Viterbi prefilters on CPU, Apple Metal, and NVIDIA CUDA, with Lean 4 proofs).</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "alphafold3",
+    "bioinformatics",
+    "msa",
+    "hmmer",
+    "lean4",
+    "apple-metal",
+    "cuda",
+    "zig"
+  ]
+}
