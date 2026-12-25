@@ -13,14 +13,14 @@ struct Params { uint first; uint n; uint stride; uint bias; uint tbm; uint tec; 
 #endif
 typedef DPT dp_t;
 
-extern "C" __global__ void msv(const uchar* res,
-                               const uint* starts,
-                               const uchar* costs_dev,
-                               const uchar* tjb_table,
-                               ushort* out,
-                               uint* counter,
+extern "C" __global__ void msv(const uchar* __restrict__ res,
+                               const uint* __restrict__ starts,
+                               const uchar* __restrict__ costs_dev,
+                               const uchar* __restrict__ tjb_table,
+                               ushort* __restrict__ out,
+                               uint* __restrict__ counter,
                                Params p,
-                               const uint* sel)
+                               const uint* __restrict__ sel)
 {
   const uint tid = threadIdx.x;
   const uint lane = tid & 31u;
@@ -32,8 +32,11 @@ extern "C" __global__ void msv(const uchar* res,
 #else
   const uchar* costs = costs_dev;
 #endif
-  const uint g = lane % W;
+  const uint g = lane & (W - 1u);
   const int leader = (int)(lane - g);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint group_mask = ((1u << W) - 1u) << (uint)leader;
+#endif
   const uint kbase = g * CELLS;
   const dp_t bias = (dp_t)p.bias;
   const dp_t tec = (dp_t)p.tec;
@@ -92,12 +95,18 @@ extern "C" __global__ void msv(const uchar* res,
       dp[0] = v;
       mx = max(mx, (unsigned int)v);
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned int xe_u;
+    asm("redux.sync.max.u32 %0, %1, %2;" : "=r"(xe_u) : "r"(mx), "r"(group_mask));
+    const dp_t xe = (dp_t)xe_u;
+#else
     #pragma unroll
     for (int d = W / 2; d >= 1; d >>= 1) {
       unsigned int o = __shfl_xor_sync(0xffffffffu, mx, d);
       if (o > mx) mx = o;
     }
     const dp_t xe = (dp_t)mx;
+#endif
     if (active) {
       bool finished = false;
       if (xe >= ovl) {
