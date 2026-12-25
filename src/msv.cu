@@ -14,22 +14,28 @@ typedef DPT dp_t;
 
 __device__ __forceinline__ dp_t warp_max_dp(dp_t mx) {
   unsigned int v = (unsigned int)mx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  unsigned int out;
+  asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
+  return (dp_t)out;
+#else
   #pragma unroll
   for (int d = 16; d >= 1; d >>= 1) {
     unsigned int o = __shfl_xor_sync(0xffffffffu, v, d);
     if (o > v) v = o;
   }
   return (dp_t)v;
+#endif
 }
 
-extern "C" __global__ void msv(const uchar* res,
-                               const uint* starts,
-                               const uchar* costs_dev,
-                               const uchar* tjb_table,
-                               ushort* out,
-                               uint* counter,
+extern "C" __global__ void msv(const uchar* __restrict__ res,
+                               const uint* __restrict__ starts,
+                               const uchar* __restrict__ costs_dev,
+                               const uchar* __restrict__ tjb_table,
+                               ushort* __restrict__ out,
+                               uint* __restrict__ counter,
                                Params p,
-                               const uint* sel)
+                               const uint* __restrict__ sel)
 {
   const uint tid = threadIdx.x;
   const uint lane = tid & 31u;

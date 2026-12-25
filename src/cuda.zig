@@ -23,6 +23,7 @@ const nvrtcResult = c_int;
 const CU_SUCCESS: CUresult = 0;
 const NVRTC_SUCCESS: nvrtcResult = 0;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 const CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
@@ -44,7 +45,13 @@ const Runtime = struct {
     cuFuncGetAttribute: *const fn (*c_int, c_int, CUfunction) callconv(.c) CUresult,
     cuMemAlloc: *const fn (*CUdeviceptr, usize) callconv(.c) CUresult,
     cuMemFree: *const fn (CUdeviceptr) callconv(.c) CUresult,
+    cuMemAllocHost: ?*const fn (*?*anyopaque, usize) callconv(.c) CUresult,
+    cuMemFreeHost: ?*const fn (*anyopaque) callconv(.c) CUresult,
+    cuMemHostRegister: ?*const fn (*anyopaque, usize, c_uint) callconv(.c) CUresult,
+    cuMemHostUnregister: ?*const fn (*anyopaque) callconv(.c) CUresult,
+    cuMemsetD8Async: *const fn (CUdeviceptr, u8, usize, CUstream) callconv(.c) CUresult,
     cuMemcpyHtoDAsync: *const fn (CUdeviceptr, *const anyopaque, usize, CUstream) callconv(.c) CUresult,
+    cuMemcpyDtoHAsync: *const fn (*anyopaque, CUdeviceptr, usize, CUstream) callconv(.c) CUresult,
     cuMemcpyDtoH: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
     cuStreamCreate: *const fn (*?CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy: *const fn (CUstream) callconv(.c) CUresult,
@@ -90,6 +97,9 @@ fn sym(comptime T: type, handle: *anyopaque, name: [:0]const u8) ?T {
 }
 
 fn loadNow() ?Runtime {
+    // Preload WSL2 DXCore dependency so binaries linked against non-system
+    // glibc (e.g. Nix) can dlopen /usr/lib/wsl/lib/libcuda.so.1.
+    _ = std.c.dlopen("/usr/lib/wsl/lib/libdxcore.so", .{ .LAZY = true, .GLOBAL = true });
     const cu = dlopenAny(&.{
         "libcuda.so.1",
         "libcuda.so",
@@ -134,7 +144,13 @@ fn loadNow() ?Runtime {
         .cuFuncGetAttribute = sym(@FieldType(Runtime, "cuFuncGetAttribute"), cu, "cuFuncGetAttribute") orelse return null,
         .cuMemAlloc = sym(@FieldType(Runtime, "cuMemAlloc"), cu, "cuMemAlloc_v2") orelse return null,
         .cuMemFree = sym(@FieldType(Runtime, "cuMemFree"), cu, "cuMemFree_v2") orelse return null,
+        .cuMemAllocHost = sym(*const fn (*?*anyopaque, usize) callconv(.c) CUresult, cu, "cuMemAllocHost_v2"),
+        .cuMemFreeHost = sym(*const fn (*anyopaque) callconv(.c) CUresult, cu, "cuMemFreeHost"),
+        .cuMemHostRegister = sym(*const fn (*anyopaque, usize, c_uint) callconv(.c) CUresult, cu, "cuMemHostRegister_v2"),
+        .cuMemHostUnregister = sym(*const fn (*anyopaque) callconv(.c) CUresult, cu, "cuMemHostUnregister"),
+        .cuMemsetD8Async = sym(@FieldType(Runtime, "cuMemsetD8Async"), cu, "cuMemsetD8Async") orelse return null,
         .cuMemcpyHtoDAsync = sym(@FieldType(Runtime, "cuMemcpyHtoDAsync"), cu, "cuMemcpyHtoDAsync_v2") orelse return null,
+        .cuMemcpyDtoHAsync = sym(@FieldType(Runtime, "cuMemcpyDtoHAsync"), cu, "cuMemcpyDtoHAsync_v2") orelse return null,
         .cuMemcpyDtoH = sym(@FieldType(Runtime, "cuMemcpyDtoH"), cu, "cuMemcpyDtoH_v2") orelse return null,
         .cuStreamCreate = sym(@FieldType(Runtime, "cuStreamCreate"), cu, "cuStreamCreate") orelse return null,
         .cuStreamDestroy = sym(@FieldType(Runtime, "cuStreamDestroy"), cu, "cuStreamDestroy_v2") orelse return null,
@@ -169,6 +185,7 @@ pub const Device = struct {
     dev: CUdevice,
     cu_ctx: CUcontext,
     stream: CUstream,
+    sm_count: usize,
     cc_major: c_int,
     cc_minor: c_int,
     name_buf: [128]u8 = undefined,
@@ -186,6 +203,8 @@ pub const Device = struct {
         if (r.cuDevicePrimaryCtxRetain(&cu_ctx, dev) != CU_SUCCESS or cu_ctx == null) return error.NoMetalDevice;
         errdefer _ = r.cuDevicePrimaryCtxRelease(dev);
         if (r.cuCtxSetCurrent(cu_ctx) != CU_SUCCESS) return error.NoMetalDevice;
+        var sm_count: c_int = 1;
+        _ = r.cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
         var cc_major: c_int = 8;
         var cc_minor: c_int = 0;
         _ = r.cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
@@ -196,6 +215,7 @@ pub const Device = struct {
             .dev = dev,
             .cu_ctx = cu_ctx.?,
             .stream = stream.?,
+            .sm_count = @intCast(@max(sm_count, 1)),
             .cc_major = cc_major,
             .cc_minor = cc_minor,
         };
@@ -254,17 +274,78 @@ pub const Device = struct {
         const n = @max(bytes.len, 16);
         var dptr: CUdeviceptr = 0;
         if (rt().cuMemAlloc(&dptr, n) != CU_SUCCESS) return error.BufferFailed;
-        return .{ .dev_ptr = dptr, .host_ptr = bytes.ptr, .len = n, .owns_host = false };
+        return .{ .dev_ptr = dptr, .host_ptr = bytes.ptr, .len = n, .host_kind = .borrowed };
+    }
+
+    pub fn devBuffer(_: *const Device, len: usize) Error!Buffer {
+        if (comptime !enabled) return error.NoMetalDevice;
+        const n = @max(len, 16);
+        var dptr: CUdeviceptr = 0;
+        if (rt().cuMemAlloc(&dptr, n) != CU_SUCCESS) return error.BufferFailed;
+        return .{ .dev_ptr = dptr, .host_ptr = undefined, .len = n, .host_kind = .none };
     }
 
     pub fn buffer(_: *const Device, len: usize) Error!Buffer {
         if (comptime !enabled) return error.NoMetalDevice;
         const n = @max(len, 16);
-        const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", n) catch return error.BufferFailed;
-        errdefer std.heap.smp_allocator.free(mem);
+        const r = rt();
+        var host_ptr: [*]u8 = undefined;
+        var host_kind: Buffer.HostKind = .heap;
+        if (r.cuMemAllocHost != null and r.cuMemFreeHost != null) {
+            var hp: ?*anyopaque = null;
+            if (r.cuMemAllocHost.?(&hp, n) == CU_SUCCESS and hp != null) {
+                host_ptr = @ptrCast(hp.?);
+                host_kind = .pinned;
+            }
+        }
+        if (host_kind == .heap) {
+            const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", n) catch return error.BufferFailed;
+            host_ptr = mem.ptr;
+        }
+        errdefer switch (host_kind) {
+            .pinned => _ = r.cuMemFreeHost.?(host_ptr),
+            .heap => {
+                const aligned: [*]align(64) u8 = @alignCast(host_ptr);
+                std.heap.smp_allocator.free(aligned[0..n]);
+            },
+            .borrowed, .none => {},
+        };
         var dptr: CUdeviceptr = 0;
-        if (rt().cuMemAlloc(&dptr, n) != CU_SUCCESS) return error.BufferFailed;
-        return .{ .dev_ptr = dptr, .host_ptr = mem.ptr, .len = n, .owns_host = true };
+        if (r.cuMemAlloc(&dptr, n) != CU_SUCCESS) return error.BufferFailed;
+        return .{ .dev_ptr = dptr, .host_ptr = host_ptr, .len = n, .host_kind = host_kind };
+    }
+
+    pub fn registerHost(_: *const Device, ptr: [*]u8, len: usize) bool {
+        if (comptime !enabled) return false;
+        const f = rt().cuMemHostRegister orelse return false;
+        return f(ptr, len, 0) == CU_SUCCESS;
+    }
+
+    pub fn unregisterHost(_: *const Device, ptr: [*]u8) void {
+        if (comptime !enabled) return;
+        const f = rt().cuMemHostUnregister orelse return;
+        _ = f(ptr);
+    }
+
+    pub fn upload(self: *const Device, b: *const Buffer, byte_len: usize) Error!void {
+        if (comptime !enabled) return error.NoMetalDevice;
+        const n = @min(byte_len, b.len);
+        if (n == 0) return;
+        if (rt().cuMemcpyHtoDAsync(b.dev_ptr, b.host_ptr, n, self.stream) != CU_SUCCESS) return error.CommandFailed;
+    }
+
+    pub fn uploadFrom(self: *const Device, b: *const Buffer, src: [*]const u8, byte_len: usize) Error!void {
+        if (comptime !enabled) return error.NoMetalDevice;
+        const n = @min(byte_len, b.len);
+        if (n == 0) return;
+        if (rt().cuMemcpyHtoDAsync(b.dev_ptr, src, n, self.stream) != CU_SUCCESS) return error.CommandFailed;
+    }
+
+    pub fn memsetAsync(self: *const Device, b: *const Buffer, val: u8, byte_len: usize) Error!void {
+        if (comptime !enabled) return error.NoMetalDevice;
+        const n = @min(byte_len, b.len);
+        if (n == 0) return;
+        if (rt().cuMemsetD8Async(b.dev_ptr, val, n, self.stream) != CU_SUCCESS) return error.CommandFailed;
     }
 
     pub fn download(self: *const Device, b: *const Buffer, byte_len: usize) Error!void {
@@ -272,8 +353,20 @@ pub const Device = struct {
         const n = @min(byte_len, b.len);
         if (n == 0) return;
         const r = rt();
+        if (r.cuMemcpyDtoHAsync(b.host_ptr, b.dev_ptr, n, self.stream) != CU_SUCCESS) return error.CommandFailed;
         if (r.cuStreamSynchronize(self.stream) != CU_SUCCESS) return error.CommandFailed;
-        if (r.cuMemcpyDtoH(b.host_ptr, b.dev_ptr, n) != CU_SUCCESS) return error.CommandFailed;
+    }
+
+    pub fn downloadAsync(self: *const Device, b: *const Buffer, byte_len: usize) Error!void {
+        if (comptime !enabled) return error.NoMetalDevice;
+        const n = @min(byte_len, b.len);
+        if (n == 0) return;
+        if (rt().cuMemcpyDtoHAsync(b.host_ptr, b.dev_ptr, n, self.stream) != CU_SUCCESS) return error.CommandFailed;
+    }
+
+    pub fn sync(self: *const Device) Error!void {
+        if (comptime !enabled) return error.NoMetalDevice;
+        if (rt().cuStreamSynchronize(self.stream) != CU_SUCCESS) return error.CommandFailed;
     }
 };
 
@@ -290,17 +383,24 @@ pub const Pipeline = struct {
 };
 
 pub const Buffer = struct {
+    pub const HostKind = enum { none, borrowed, heap, pinned };
+
     dev_ptr: CUdeviceptr,
     host_ptr: [*]u8,
     len: usize,
-    owns_host: bool,
+    host_kind: HostKind,
 
     pub fn deinit(self: *Buffer) void {
         if (comptime !enabled) return;
-        _ = rt().cuMemFree(self.dev_ptr);
-        if (self.owns_host) {
-            const aligned: [*]align(64) u8 = @alignCast(self.host_ptr);
-            std.heap.smp_allocator.free(aligned[0..self.len]);
+        const r = rt();
+        _ = r.cuMemFree(self.dev_ptr);
+        switch (self.host_kind) {
+            .pinned => _ = r.cuMemFreeHost.?(self.host_ptr),
+            .heap => {
+                const aligned: [*]align(64) u8 = @alignCast(self.host_ptr);
+                std.heap.smp_allocator.free(aligned[0..self.len]);
+            },
+            .borrowed, .none => {},
         }
     }
 
@@ -326,36 +426,6 @@ pub fn runAll(dev: *const Device, dispatches: []const Dispatch, log: *Io.Writer)
     if (comptime !enabled) return error.NoMetalDevice;
     if (dispatches.len == 0) return;
     const r = rt();
-    // Upload each unique buffer once before launching the batch.
-    var seen_bufs: [64]CUdeviceptr = undefined;
-    var n_seen: usize = 0;
-    for (dispatches) |d| {
-        for (d.args) |a| {
-            const b: *const Buffer = switch (a) {
-                .buffer => |bp| bp,
-                .buffer_at => |ba| ba.buf,
-                .bytes => continue,
-            };
-            var found = false;
-            for (seen_bufs[0..n_seen]) |sp| {
-                if (sp == b.dev_ptr) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                if (n_seen < seen_bufs.len) {
-                    seen_bufs[n_seen] = b.dev_ptr;
-                    n_seen += 1;
-                }
-                const res = r.cuMemcpyHtoDAsync(b.dev_ptr, b.host_ptr, b.len, dev.stream);
-                if (res != CU_SUCCESS) {
-                    try log.print("cuda: HtoD copy ({d} bytes) failed: {s}\n", .{ b.len, cuErrText(res) });
-                    return error.CommandFailed;
-                }
-            }
-        }
-    }
 
     for (dispatches) |d| {
         var slots: [16][64]u8 align(16) = undefined;
@@ -394,12 +464,6 @@ pub fn runAll(dev: *const Device, dispatches: []const Dispatch, log: *Io.Writer)
             try log.print("cuda: cuLaunchKernel failed: {s}\n", .{cuErrText(res)});
             return error.CommandFailed;
         }
-    }
-
-    const sres = r.cuStreamSynchronize(dev.stream);
-    if (sres != CU_SUCCESS) {
-        try log.print("cuda: stream sync failed: {s}\n", .{cuErrText(sres)});
-        return error.CommandFailed;
     }
 }
 

@@ -17,11 +17,11 @@ __constant__ uchar RNA_COMP[18] = {
   3, 2, 1, 0, 4, 6, 5, 8, 7, 9, 10, 14, 13, 12, 11, 15, 16, 17
 };
 
-extern "C" __global__ void ssv(const uchar* res,
-                               const SsvWork* work,
-                               const uchar* costs_dev,
-                               uint* first_hit,
-                               uint* counter,
+extern "C" __global__ void ssv(const uchar* __restrict__ res,
+                               const SsvWork* __restrict__ work,
+                               const uchar* __restrict__ costs_dev,
+                               uint* __restrict__ first_hit,
+                               uint* __restrict__ counter,
                                SsvParams p)
 {
   const uint tid = threadIdx.x;
@@ -85,11 +85,17 @@ extern "C" __global__ void ssv(const uchar* res,
         dp[0] = v;
         mx = max(mx, (unsigned int)v);
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      unsigned int xe_u;
+      asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(xe_u) : "r"(mx));
+      mx = xe_u;
+#else
       #pragma unroll
       for (int d = 16; d >= 1; d >>= 1) {
         unsigned int o = __shfl_xor_sync(0xffffffffu, mx, d);
         if (o > mx) mx = o;
       }
+#endif
       if ((dp_t)mx >= thresh) {
         if (lane == 0u) atomicMin(&first_hit[target_idx * 2u + (rev ? 1u : 0u)], pos);
         break;
