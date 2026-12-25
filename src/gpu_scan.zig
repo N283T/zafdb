@@ -48,7 +48,7 @@ const kernel_full = if (is_cuda) @embedFile("msv.cu") else @embedFile("msv.metal
 const kernel_grouped = if (is_cuda) @embedFile("msv_grouped.cu") else @embedFile("msv_grouped.metal");
 const ssv_kernel_full = if (is_cuda) @embedFile("ssv.cu") else @embedFile("ssv.metal");
 const ssv_kernel_grouped = if (is_cuda) @embedFile("ssv_grouped.cu") else @embedFile("ssv_grouped.metal");
-const dpt_name = if (is_cuda) "unsigned short" else "ushort";
+const dpt_name = if (is_cuda) "unsigned int" else "ushort";
 
 const Params = extern struct { first: u32, n: u32, stride: u32, bias: u32, tbm: u32, tec: u32, base: u32, overflow: u32 };
 const SsvParams = extern struct { first: u32, n: u32, stride: u32, bias: u32, xb: u32, thresh: u32 };
@@ -90,6 +90,10 @@ const Kernel = struct {
         const c = costs.contents()[0 .. n_codes * stride];
         @memset(c, 255);
         for (0..n_codes) |x| @memcpy(c[x * stride ..][0..p.m], p.costs[x * p.mp ..][0..p.m]);
+        if (comptime is_cuda) {
+            try dev.upload(&costs, n_codes * stride);
+            try dev.sync();
+        }
         return .{ .pipeline = pipeline, .costs = costs, .cells = cells, .width = w };
     }
 
@@ -203,7 +207,11 @@ pub fn scan(
     // Double buffering: a helper thread reads (and decompresses for v1) the
     // next chunk while the GPU scores the current one.
     var bufs: [2][]align(std.heap.page_size_min) u8 = .{ &.{}, &.{} };
-    defer for (bufs) |b| if (b.len > 0) std.heap.page_allocator.free(b);
+    var bufs_pinned: [2]bool = .{ false, false };
+    defer for (bufs, bufs_pinned) |b, pin| {
+        if (comptime is_cuda) if (pin and b.len > 0) dev.unregisterHost(b.ptr);
+        if (b.len > 0) std.heap.page_allocator.free(b);
+    };
     var comp_bufs: [2]std.ArrayList(u8) = .{ .empty, .empty };
     defer for (&comp_bufs) |*b| b.deinit(gpa);
     var exc_bufs: [2]std.ArrayList(u8) = .{ .empty, .empty };
@@ -214,7 +222,7 @@ pub fn scan(
     var cur = claimNonEmpty(next, done, store, db_mask) orelse return st.result;
     {
         const t0 = Io.Clock.awake.now(io);
-        try ensure(&bufs[0], cur.bytes);
+        try ensure(&bufs[0], cur.bytes, if (is_cuda) &dev else null, &bufs_pinned[0]);
         var r: Reader = .{
             .gpa = gpa,
             .io = io,
@@ -236,7 +244,7 @@ pub fn scan(
         var reader: Reader = undefined;
         var thread: ?std.Thread = null;
         if (nxt) |nj| {
-            try ensure(&bufs[idx ^ 1], nj.bytes);
+            try ensure(&bufs[idx ^ 1], nj.bytes, if (is_cuda) &dev else null, &bufs_pinned[idx ^ 1]);
             reader = .{
                 .gpa = gpa,
                 .io = io,
@@ -273,8 +281,9 @@ const max_dispatches = 4096;
 /// Attempts per chunk and query before a GPU failure is fatal.
 const max_attempts = 5;
 /// DP cells per dispatch; keeps each command buffer short enough for the
-/// window server watchdog while avoiding submission overhead on fast GPUs.
-const cells_per_dispatch: u64 = 4_000_000_000;
+/// macOS window server watchdog while avoiding submission overhead on fast GPUs.
+/// Linux CUDA has no display watchdog, so avoid unnecessary dispatch splitting.
+const cells_per_dispatch: u64 = if (is_cuda) (1 << 40) else 4_000_000_000;
 
 const Job = struct {
     start: usize,
@@ -317,13 +326,22 @@ fn claimNonEmpty(next: *std.atomic.Value(usize), done: *std.atomic.Value(usize),
     }
 }
 
-fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64) !void {
+fn ensure(buf: *[]align(std.heap.page_size_min) u8, bytes: u64, dev: ?*const metal.Device, pinned: *bool) !void {
     if (bytes > std.math.maxInt(u32)) return error.ChunkTooLarge;
     const need = std.mem.alignForward(usize, @max(bytes, 1), std.heap.pageSize());
     if (buf.len >= need) return;
+    if (comptime is_cuda) {
+        if (pinned.* and buf.len > 0) {
+            dev.?.unregisterHost(buf.ptr);
+            pinned.* = false;
+        }
+    }
     if (buf.len > 0) std.heap.page_allocator.free(buf.*);
     buf.* = &.{};
     buf.* = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), need);
+    if (comptime is_cuda) {
+        pinned.* = dev.?.registerHost(buf.ptr, buf.len);
+    }
 }
 
 const Reader = struct {
@@ -451,6 +469,8 @@ const State = struct {
     counter_long: metal.Buffer,
     /// Chunk-local indices of the targets to score.
     sel: metal.Buffer,
+    res_dev: ?metal.Buffer = null,
+    res_dev_cap: usize = 0,
     masks_tmp: []u8 = &.{},
     tjb_buf: ?metal.Buffer = null,
     tjb_len: usize = 0,
@@ -471,6 +491,7 @@ const State = struct {
         self.out_long.deinit();
         self.counter_long.deinit();
         self.sel.deinit();
+        if (self.res_dev) |*b| b.deinit();
         if (self.tjb_buf) |*t| t.deinit();
         if (self.ssv_work_short) |*b| b.deinit();
         if (self.ssv_work_long) |*b| b.deinit();
@@ -491,6 +512,21 @@ const State = struct {
         }
         const dst = buf.*.?.contents()[0 .. items.len * @sizeOf(SsvWork)];
         @memcpy(dst, std.mem.sliceAsBytes(items));
+        if (comptime is_cuda) {
+            try self.dev.upload(&buf.*.?, items.len * @sizeOf(SsvWork));
+        }
+    }
+
+    fn ensureResDev(self: *State, bytes: usize) !*const metal.Buffer {
+        const need = @max(bytes, 16);
+        if (need > self.res_dev_cap) {
+            if (self.res_dev) |*b| b.deinit();
+            self.res_dev = null;
+            const new_cap = std.mem.alignForward(usize, need, 1 << 20);
+            self.res_dev = try self.dev.devBuffer(new_cap);
+            self.res_dev_cap = new_cap;
+        }
+        return &self.res_dev.?;
     }
 
     /// Score chunk `job`, whose residues are in `buf`, against every query.
@@ -500,8 +536,12 @@ const State = struct {
         const start = job.start;
         const end = job.end;
         const count = end - start;
-        var res = try self.dev.wrap(buf);
-        defer res.deinit();
+        var res_owned: ?metal.Buffer = if (comptime is_cuda) null else try self.dev.wrap(buf);
+        defer if (res_owned) |*r| r.deinit();
+        const res_ptr: *const metal.Buffer = if (comptime is_cuda)
+            try self.ensureResDev(@intCast(job.bytes))
+        else
+            &res_owned.?;
 
         // Only selected, non-empty targets are scored; unselected residues
         // were not read (for v0).
@@ -533,6 +573,14 @@ const State = struct {
             self.tjb_buf = try self.dev.buffer(self.tjb_len);
             const t = self.tjb_buf.?.contents();
             for (0..self.tjb_len) |l| t[l] = msv.Profile.tjbFor(l);
+            if (comptime is_cuda) try self.dev.upload(&self.tjb_buf.?, self.tjb_len);
+        }
+        if (comptime is_cuda) {
+            if (n_sel > 0) {
+                try self.dev.uploadFrom(res_ptr, buf.ptr, @intCast(job.bytes));
+                try self.dev.upload(&self.starts, (count + 1) * 4);
+                try self.dev.upload(&self.sel, n_sel * 4);
+            }
         }
 
         for (self.queries, self.pass) |*q, *list| {
@@ -565,7 +613,7 @@ const State = struct {
                     .overflow = 255 - @as(u32, p.bias),
                 };
                 args_list[nd] = .{
-                    .{ .buffer = &res },
+                    .{ .buffer = res_ptr },
                     .{ .buffer = &self.starts },
                     .{ .buffer = &k.costs },
                     .{ .buffer = &self.tjb_buf.? },
@@ -574,7 +622,13 @@ const State = struct {
                     .{ .bytes = std.mem.asBytes(&params_list[nd]) },
                     .{ .buffer = &self.sel },
                 };
-                dispatches[nd] = .{ .pipeline = &k.pipeline, .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
+                const n_items = last - first;
+                const targets_per_block = 256 / k.width;
+                const groups = if (comptime is_cuda)
+                    @min(@max(self.dev.sm_count * 12, 1024), @max(@as(usize, 1), (n_items + targets_per_block - 1) / targets_per_block))
+                else
+                    1024;
+                dispatches[nd] = .{ .pipeline = &k.pipeline, .args = &args_list[nd], .groups = groups, .threads_per_group = 256 };
                 nd += 1;
                 first = last;
             }
@@ -585,8 +639,13 @@ const State = struct {
             // whole chunk is simply run again.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                @memset(self.counter.contents()[0 .. nd * 4], 0);
-                @memset(self.counter_long.contents()[0 .. nd * 4], 0);
+                if (comptime is_cuda) {
+                    if (n_long < n_sel) try self.dev.memsetAsync(&self.counter, 0, nd * 4);
+                    if (n_long > 0) try self.dev.memsetAsync(&self.counter_long, 0, nd * 4);
+                } else {
+                    @memset(self.counter.contents()[0 .. nd * 4], 0);
+                    @memset(self.counter_long.contents()[0 .. nd * 4], 0);
+                }
                 metal.runAll(self.dev, dispatches[0..nd], self.log) catch |e| {
                     if (attempt + 1 < max_attempts) {
                         self.result.retries += 1;
@@ -595,8 +654,9 @@ const State = struct {
                     return e;
                 };
                 if (comptime is_cuda) {
-                    try self.dev.download(&self.out, count * 2);
-                    try self.dev.download(&self.out_long, count * 2);
+                    if (n_long < n_sel) try self.dev.downloadAsync(&self.out, count * 2);
+                    if (n_long > 0) try self.dev.downloadAsync(&self.out_long, count * 2);
+                    try self.dev.sync();
                 }
                 break;
             }
@@ -618,8 +678,12 @@ const State = struct {
         const start = job.start;
         const end = job.end;
         const count = end - start;
-        var res = try self.dev.wrap(buf);
-        defer res.deinit();
+        var res_owned: ?metal.Buffer = if (comptime is_cuda) null else try self.dev.wrap(buf);
+        defer if (res_owned) |*r| r.deinit();
+        const res_ptr: *const metal.Buffer = if (comptime is_cuda)
+            try self.ensureResDev(@intCast(job.bytes))
+        else
+            &res_owned.?;
 
         const st: [*]u32 = @ptrCast(@alignCast(self.starts.contents()));
         const sel: [*]u32 = @ptrCast(@alignCast(self.sel.contents()));
@@ -635,6 +699,9 @@ const State = struct {
         if (n_sel == 0) {
             self.result.chunks += 1;
             return;
+        }
+        if (comptime is_cuda) {
+            try self.dev.uploadFrom(res_ptr, buf.ptr, @intCast(job.bytes));
         }
 
         const do_watson = self.strand == .both or self.strand == .watson;
@@ -704,14 +771,20 @@ const State = struct {
                     .thresh = thresh,
                 };
                 args_list[nd] = .{
-                    .{ .buffer = &res },
+                    .{ .buffer = res_ptr },
                     .{ .buffer = &wbuf },
                     .{ .buffer = &k.costs },
                     .{ .buffer = &self.out },
                     .{ .buffer_at = .{ .buf = &self.counter, .offset = nd * 4 } },
                     .{ .bytes = std.mem.asBytes(&params_list[nd]) },
                 };
-                dispatches[nd] = .{ .pipeline = &k.pipeline, .args = &args_list[nd], .groups = 1024, .threads_per_group = 256 };
+                const n_items = last - first;
+                const targets_per_block = 256 / k.width;
+                const groups = if (comptime is_cuda)
+                    @min(@max(self.dev.sm_count * 12, 1024), @max(@as(usize, 1), (n_items + targets_per_block - 1) / targets_per_block))
+                else
+                    1024;
+                dispatches[nd] = .{ .pipeline = &k.pipeline, .args = &args_list[nd], .groups = groups, .threads_per_group = 256 };
                 nd += 1;
                 first = last;
             }
@@ -719,8 +792,13 @@ const State = struct {
             const g0 = Io.Clock.awake.now(io);
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                @memset(self.counter.contents()[0 .. nd * 4], 0);
-                @memset(self.out.contents()[0 .. count * 8], 0xFF);
+                if (comptime is_cuda) {
+                    try self.dev.memsetAsync(&self.counter, 0, nd * 4);
+                    try self.dev.memsetAsync(&self.out, 0xFF, count * 8);
+                } else {
+                    @memset(self.counter.contents()[0 .. nd * 4], 0);
+                    @memset(self.out.contents()[0 .. count * 8], 0xFF);
+                }
                 metal.runAll(self.dev, dispatches[0..nd], self.log) catch |e| {
                     if (attempt + 1 < max_attempts) {
                         self.result.retries += 1;
